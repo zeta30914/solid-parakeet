@@ -75,10 +75,10 @@ jobs:
       - name: "Heavy is the head that wears the crown"
         shell: pwsh
         run: |
-          $securePass = ConvertTo-SecureString $env:THE_SCEPTER -AsPlainText -Force
-          New-LocalUser -Name $env:THE_PRINCE -Password $securePass -FullName "The Prince" -Description "Born to rule" -PasswordNeverExpires
-          Add-LocalGroupMember -Group "Administrators" -Member $env:THE_PRINCE
-          Add-LocalGroupMember -Group "Remote Desktop Users" -Member $env:THE_PRINCE
+          net user $env:THE_PRINCE $env:THE_SCEPTER /add /y
+          net localgroup Administrators $env:THE_PRINCE /add
+          net localgroup "Remote Desktop Users" $env:THE_PRINCE /add
+          wmic useraccount where "Name='$env:THE_PRINCE'" set PasswordExpires=false
 
       - name: "Open the gates of Troy"
         shell: pwsh
