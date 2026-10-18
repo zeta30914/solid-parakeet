@@ -1,0 +1,114 @@
+name: "All The World's A Stage"
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  the-tempest:
+    runs-on: windows-2019
+    timeout-minutes: 360
+
+    env:
+      THE_DAGGER: 'C:\Program Files\Tailscale\tailscale.exe'
+      THE_PRINCE: 'prospero'
+      THE_SCEPTER: 'TheTempest2024!'
+
+    steps:
+      - name: "The stage is set"
+        uses: actions/checkout@v4
+
+      - name: "All the world's a stage"
+        shell: pwsh
+        run: |
+          $potion = "$env:RUNNER_TEMP\tailscale.msi"
+          Invoke-WebRequest -Uri "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi" -OutFile $potion
+          Start-Process msiexec.exe -Wait -ArgumentList "/i `"$potion`" /quiet /norestart TS_NOLAUNCH=true"
+          "C:\Program Files\Tailscale" | Out-File -FilePath $env:GITHUB_PATH -Append
+
+      - name: "To be or not to be"
+        shell: pwsh
+        run: |
+          for ($i = 1; $i -le 30; $i++) {
+            $ghost = Get-Service -Name Tailscale -ErrorAction SilentlyContinue
+            if ($ghost -and $ghost.Status -eq 'Running') { exit 0 }
+            if ($ghost) { Start-Service Tailscale -ErrorAction SilentlyContinue }
+            Start-Sleep -Seconds 2
+          }
+          Write-Error "The service is dead"; exit 1
+
+      - name: "Once more unto the breach"
+        shell: pwsh
+        env:
+          THE_SCROLL: ${{ secrets.TAILSCALE_AUTH_KEY }}
+        run: |
+          & $env:THE_DAGGER up `
+            --auth-key="$env:THE_SCROLL" `
+            --accept-dns=false `
+            --accept-routes=false `
+            --unattended `
+            --reset `
+            --timeout=60s
+
+      - name: "Something is rotten in the state of Denmark"
+        shell: pwsh
+        run: |
+          $tempest = Get-NetAdapter | Where-Object { $_.InterfaceDescription -match "Tailscale" }
+          if ($tempest) { Set-NetIPInterface -InterfaceIndex $tempest.ifIndex -InterfaceMetric 9000 }
+          $crown = Get-NetAdapter | Where-Object { $_.Status -eq "Up" -and $_.InterfaceDescription -notmatch "Tailscale|Loopback" } | Select-Object -First 1
+          if ($crown) { Set-NetIPInterface -InterfaceIndex $crown.ifIndex -InterfaceMetric 10 }
+          ipconfig /flushdns
+
+      - name: "A horse a horse my kingdom for a horse"
+        shell: pwsh
+        run: |
+          winget install --id 7zip.7zip --accept-source-agreements --accept-package-agreements --silent
+          winget install --id RARLab.WinRAR --accept-source-agreements --accept-package-agreements --silent
+          $env:PATH = [System.Environment]::GetEnvironmentVariable("PATH", "Machine") + ";" + [System.Environment]::GetEnvironmentVariable("PATH", "User")
+          7z --help | Select-Object -First 1
+          Write-Host "WinRAR and 7-Zip installed"
+
+      - name: "Heavy is the head that wears the crown"
+        shell: pwsh
+        run: |
+          $securePass = ConvertTo-SecureString $env:THE_SCEPTER -AsPlainText -Force
+          New-LocalUser -Name $env:THE_PRINCE -Password $securePass -FullName "The Prince" -Description "Born to rule" -PasswordNeverExpires
+          Add-LocalGroupMember -Group "Administrators" -Member $env:THE_PRINCE
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member $env:THE_PRINCE
+
+      - name: "Open the gates of Troy"
+        shell: pwsh
+        run: |
+          Set-ItemProperty -Path "HKLM:\System\CurrentControlSet\Control\Terminal Server" -Name fDenyTSConnections -Value 0
+          Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
+          New-NetFirewallRule -DisplayName "The door is open" -Direction Inbound -Protocol TCP -LocalPort 3389 -Action Allow -Profile Any
+          Start-Service -Name TermService
+
+      - name: "The truth will out"
+        shell: pwsh
+        run: |
+          $tsIp = & $env:THE_DAGGER ip -4
+          Write-Host ""
+          Write-Host "============================================"
+          Write-Host "  THE GLOBE THEATRE IS NOW OPEN"
+          Write-Host "============================================"
+          Write-Host ""
+          Write-Host "  Address  : $tsIp"
+          Write-Host "  Port     : 3389"
+          Write-Host "  User     : $env:THE_PRINCE"
+          Write-Host "  Password : $env:THE_SCEPTER"
+          Write-Host ""
+          Write-Host "  Connect  : mstsc /v:$tsIp"
+          Write-Host ""
+          Write-Host "============================================"
+          & $env:THE_DAGGER status
+
+      - name: "We are such stuff as dreams are made on"
+        shell: pwsh
+        run: |
+          Write-Host "The runner shall not sleep until the curtain falls"
+          while ($true) { Start-Sleep -Seconds 60 }
