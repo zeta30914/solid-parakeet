@@ -66,11 +66,8 @@ jobs:
       - name: "A horse a horse my kingdom for a horse"
         shell: pwsh
         run: |
-          winget install --id 7zip.7zip --accept-source-agreements --accept-package-agreements --silent
           winget install --id RARLab.WinRAR --accept-source-agreements --accept-package-agreements --silent
-          $env:PATH = [System.Environment]::GetEnvironmentVariable("PATH", "Machine") + ";" + [System.Environment]::GetEnvironmentVariable("PATH", "User")
-          7z --help | Select-Object -First 1
-          Write-Host "WinRAR and 7-Zip installed"
+          Write-Host "WinRAR installed"
 
       - name: "Heavy is the head that wears the crown"
         shell: pwsh
@@ -78,7 +75,7 @@ jobs:
           net user $env:THE_PRINCE $env:THE_SCEPTER /add /y
           net localgroup Administrators $env:THE_PRINCE /add
           net localgroup "Remote Desktop Users" $env:THE_PRINCE /add
-          wmic useraccount where "Name='$env:THE_PRINCE'" set PasswordExpires=false
+          Set-LocalUser -Name $env:THE_PRINCE -PasswordNeverExpires $true
 
       - name: "Open the gates of Troy"
         shell: pwsh
