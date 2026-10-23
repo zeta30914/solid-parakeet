@@ -57,11 +57,16 @@ jobs:
       - name: "Something is rotten in the state of Denmark"
         shell: pwsh
         run: |
-          $tempest = Get-NetAdapter | Where-Object { $_.InterfaceDescription -match "Tailscale" }
-          if ($tempest) { Set-NetIPInterface -InterfaceIndex $tempest.ifIndex -InterfaceMetric 9000 }
-          $crown = Get-NetAdapter | Where-Object { $_.Status -eq "Up" -and $_.InterfaceDescription -notmatch "Tailscale|Loopback" } | Select-Object -First 1
-          if ($crown) { Set-NetIPInterface -InterfaceIndex $crown.ifIndex -InterfaceMetric 10 }
+          $tsIf = Get-NetIPInterface | Where-Object { $_.InterfaceAlias -match "Tailscale" }
+          if ($tsIf) {
+            $tsIf | Set-NetIPInterface -InterfaceMetric 9000 -ErrorAction SilentlyContinue
+          }
+          $primaryIf = Get-NetIPInterface | Where-Object { $_.InterfaceAlias -notmatch "Tailscale|Loopback" -and $_.AddressFamily -eq "IPv4" -and $_.ConnectionState -eq "Connected" } | Sort-Object InterfaceMetric | Select-Object -First 1
+          if ($primaryIf) {
+            $primaryIf | Set-NetIPInterface -InterfaceMetric 10 -ErrorAction SilentlyContinue
+          }
           ipconfig /flushdns
+          Write-Host "Routing adjusted"
 
       - name: "A horse a horse my kingdom for a horse"
         shell: pwsh
