@@ -74,27 +74,6 @@ jobs:
           winget install --id RARLab.WinRAR --accept-source-agreements --accept-package-agreements --silent
           Write-Host "WinRAR installed"
 
-      - name: "The merchant of Venice"
-        shell: pwsh
-        run: |
-          $idmInstaller = "$env:RUNNER_TEMP\idman.exe"
-          Invoke-WebRequest -Uri "https://mirror2.internetdownloadmanager.com/idman642build27.exe" -OutFile $idmInstaller
-          Start-Process -FilePath $idmInstaller -ArgumentList "/S" -Wait
-          $idmDir = "C:\Program Files (x86)\Internet Download Manager"
-          & "$idmDir\idman.exe" /r
-          $chromeExt = "HKLM:\SOFTWARE\Google\Chrome\Extensions\ngpampappnmepgilojfohadhhmbhlaek"
-          New-Item -Path $chromeExt -Force | Out-Null
-          Set-ItemProperty -Path $chromeExt -Name "update_url" -Value "https://clients2.google.com/service/update2/crx"
-          $edgeExt = "HKLM:\SOFTWARE\Microsoft\Edge\Extensions\ngpampappnmepgilojfohadhhmbhlaek"
-          New-Item -Path $edgeExt -Force | Out-Null
-          Set-ItemProperty -Path $edgeExt -Name "update_url" -Value "https://edge.microsoft.com/extensionwebstorebase/v1/crx"
-          Copy-Item "$idmDir\IDMan.exe" "C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Startup\IDMan.lnk" -Force -ErrorAction SilentlyContinue
-          $shell = New-Object -ComObject WScript.Shell
-          $shortcut = $shell.CreateShortcut("C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Startup\IDMan.lnk")
-          $shortcut.TargetPath = "$idmDir\IDMan.exe"
-          $shortcut.Save()
-          Write-Host "IDM installed and browser integration registered"
-
       - name: "Heavy is the head that wears the crown"
         shell: pwsh
         run: |
