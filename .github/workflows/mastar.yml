@@ -22,6 +22,32 @@ jobs:
       - name: "The stage is set"
         uses: actions/checkout@v4
 
+      - name: "The fault, dear Brutus, is not in our stars"
+        shell: pwsh
+        run: |
+          $installerPolicy = 'HKLM:\Software\Policies\Microsoft\Windows\Installer'
+          if (-not (Test-Path $installerPolicy)) { New-Item -Path $installerPolicy -Force | Out-Null }
+          Set-ItemProperty -Path $installerPolicy -Name DisableMSI -Type DWord -Value 0
+          Set-ItemProperty -Path $installerPolicy -Name SafeForAuthenticode -Type DWord -Value 0
+          Write-Host "Policy Cleared. Try installing now." -ForegroundColor Green
+
+      - name: "What's in a name? That which we call a rose"
+        shell: pwsh
+        run: |
+          winget install --id Tonec.InternetDownloadManager --exact --source winget --accept-source-agreements --accept-package-agreements --silent
+          if ($LASTEXITCODE -ne 0) { throw "IDM installation failed with exit code $LASTEXITCODE" }
+
+          $packages = winget search --id Python.Python.3 --source winget --accept-source-agreements
+          if ($LASTEXITCODE -ne 0) { throw "Python package search failed with exit code $LASTEXITCODE" }
+          $pythonId = $packages | ForEach-Object {
+            if ($_ -match '(?<!\S)(Python\.Python\.3\.(\d+))(?!\S)') {
+              [PSCustomObject]@{ Id = $Matches[1]; Minor = [int]$Matches[2] }
+            }
+          } | Sort-Object Minor -Descending | Select-Object -First 1 -ExpandProperty Id
+          if (-not $pythonId) { throw 'Could not find a Python 3 package in winget' }
+          winget install --id $pythonId --exact --source winget --scope machine --accept-source-agreements --accept-package-agreements --silent
+          if ($LASTEXITCODE -ne 0) { throw "Python installation failed with exit code $LASTEXITCODE" }
+
       - name: "All the world's a stage"
         shell: pwsh
         run: |
