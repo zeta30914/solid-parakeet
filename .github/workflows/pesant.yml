@@ -689,7 +689,7 @@ jobs:
           ACCEL="$(cat /tmp/accel.arg 2>/dev/null || true)"
           WINDOWED=0
 
-          pgrep -x Xvfb >/dev/null || { Xvfb :1 -screen 0 1080x1920x24 >/tmp/xvfb.log 2>&1 & sleep 3; }
+          pgrep -x Xvfb >/dev/null || { Xvfb :1 -screen 0 1280x2560x24 >/tmp/xvfb.log 2>&1 & sleep 3; }
           export DISPLAY=:1
           xdpyinfo -display :1 >/dev/null 2>&1 || { echo "::error::Xvfb :1 did not start"; tail -20 /tmp/xvfb.log || true; exit 1; }
           echo "Xvfb :1 is up"
@@ -721,6 +721,28 @@ jobs:
             xdotool search --onlyvisible --name ".*" 2>/dev/null | while read -r w; do
               echo "  $w  $(xdotool getwindowname "$w" 2>/dev/null)"
             done || true
+
+            echo "--- clearing the warnings that would cover the phone ---"
+            for pat in "Compatibility Warnings" "Nested Virtualization" "Emulator"; do
+              for w in $(xdotool search --name "$pat" 2>/dev/null || true); do
+                name=$(xdotool getwindowname "$w" 2>/dev/null || echo "?")
+                case "$name" in
+                  "Android Emulator -"*|Emulator) ;;
+                  *) echo "  dismissing: $name"
+                     xdotool key --window "$w" Escape 2>/dev/null || true
+                     xdotool key --window "$w" Return 2>/dev/null || true ;;
+                esac
+              done
+            done
+            sleep 3
+
+            echo "--- placing the phone window ---"
+            for w in $(xdotool search --name "Android Emulator" 2>/dev/null || true); do
+              xdotool windowmove "$w" 0 0 2>/dev/null || true
+              xdotool windowsize "$w" 1280 2400 2>/dev/null || true
+              xdotool windowraise "$w" 2>/dev/null || true
+              echo "  placed $w at 0,0"
+            done
             WINDOWED=1; echo "WINDOWED=1" >> "$GITHUB_ENV"
           else
             echo "::warning::the emulator never opened a window on Xvfb"
@@ -768,6 +790,14 @@ jobs:
           sleep 3
           [ -f /tmp/sight.log ] && tail -5 /tmp/sight.log || true
 
+          echo "--- what does the bridge actually show? ---"
+          if ffmpeg -y -loglevel error -f x11grab -video_size 1280x2560 -i :1 -frames:v 1 /tmp/bridge.png 2>/tmp/grab.err; then
+            ls -l /tmp/bridge.png
+            echo "captured /tmp/bridge.png"
+          else
+            echo "::warning::screenshot failed"; cat /tmp/grab.err || true
+          fi
+
           TS_IP=$(tailscale ip -4 | head -1)
           echo "--- is the bridge listening? ---"
           ss -ltn 2>/dev/null | grep 5900 || echo "::warning::no listener on 5900"
@@ -797,6 +827,7 @@ jobs:
       - name: The record of the waking is carried out, whatever became of it
         if: always()
         run: |
+          DISPLAY=:1 ffmpeg -y -loglevel error -f x11grab -video_size 1280x2560 -i :1 -frames:v 1 /tmp/bridge.png 2>/dev/null || true
           {
             echo "### Emulator log tail"
             echo '```'
@@ -817,6 +848,9 @@ jobs:
           name: emulator-log-${{ github.run_id }}
           path: |
             /tmp/emulator.log
+            /tmp/emulator-gui.log
+            /tmp/bridge.png
+            /tmp/sight.log
             /tmp/accel.arg
           if-no-files-found: warn
           retention-days: 7
