@@ -454,44 +454,79 @@ jobs:
           adb shell "ls -l /debug_ramdisk/magisk /sbin/magisk /data/adb/magisk 2>/dev/null" || true
           adb shell "which su 2>/dev/null; ls -l /system/bin/su /system/xbin/su 2>/dev/null" || true
 
-          if adb shell "su -c id" 2>/dev/null | grep -q 'uid=0'; then
-            echo "root works as a non-root shell through Magisk su"
-            echo "SU_WORKS=1" >> "$GITHUB_ENV"
-          else
-            echo "::warning::su does not answer as a plain shell; checking whether the shell is already root"
-            if [ "$(adb shell id -u 2>/dev/null | tr -d '\r')" = "0" ]; then
-              echo "the shell is uid 0, so Magisk modules install without su"
-              echo "SU_WORKS=1" >> "$GITHUB_ENV"
-            else
-              echo "::error::no path to root on this image: not through su, and the shell is not uid 0"
-              echo "::error::image_tag=google_apis is the setting that gives a rootable, debuggable image"
-              echo "SU_WORKS=0" >> "$GITHUB_ENV"
-              exit 1
-            fi
+          adb shell "id" || true
+          echo "--- how does the device reach root? ---"
+          adb shell "pwd; echo \"PATH=\$PATH\"; command -v su; ls -l /debug_ramdisk 2>/dev/null | head" || true
+
+          ROOT_MODE="none"
+          if [ "$(adb shell id -u 2>/dev/null | tr -d '\r')" = "0" ]; then
+            ROOT_MODE="adbroot"
+            echo "the adb shell is uid 0 on this image: commands run as root without su"
+          elif adb shell "su -c id" 2>/dev/null | grep -q 'uid=0'; then
+            ROOT_MODE="su"
+            echo "Magisk su answers for the adb shell"
+          elif adb shell "/debug_ramdisk/su -c id" 2>/dev/null | grep -q 'uid=0'; then
+            ROOT_MODE="magisk-su-path"
+            echo "Magisk's own su answers at /debug_ramdisk/su; the image's su shadows it on PATH"
           fi
 
-          adb shell "id" || true
+          if [ "$ROOT_MODE" = "none" ]; then
+            echo "::error::no path to root: the shell is not uid 0 and no su variant answered"
+            echo "::error::image_tag=google_apis is the setting that gives a rootable, debuggable image"
+            echo "SU_WORKS=0" >> "$GITHUB_ENV"
+            exit 1
+          fi
+          echo "root mode: $ROOT_MODE"
+          echo "$ROOT_MODE" > /tmp/rootmode
+          echo "ROOT_MODE=$ROOT_MODE" >> "$GITHUB_ENV"
+          echo "SU_WORKS=1" >> "$GITHUB_ENV"
+
+          cat > asroot <<'ROOTWRAP'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          mode=$(cat /tmp/rootmode 2>/dev/null || echo none)
+          case "$mode" in
+            adbroot)
+              if [ "$(adb shell id -u 2>/dev/null | tr -d '\r')" != "0" ]; then
+                adb root >/dev/null 2>&1 || true
+                sleep 2
+                adb wait-for-device || true
+              fi
+              exec adb shell "$1"
+              ;;
+            magisk-su-path) exec adb shell "/debug_ramdisk/su -c '$1'" ;;
+            su)            exec adb shell "su -c '$1'" ;;
+            *) echo "root is not available (mode=$mode)" >&2; exit 1 ;;
+          esac
+          ROOTWRAP
+          chmod +x asroot
+          echo "$GITHUB_WORKSPACE" >> "$GITHUB_PATH"
+          echo "--- wrapper smoke test ---"
+          ./asroot "id"
 
       - name: The hidden switches are found, and the eye is opened
         run: |
           set -euo pipefail
-          adb shell su -c "magisk --sqlite \"INSERT OR REPLACE INTO settings (key,value) VALUES('zygisk',1)\""
-          adb shell su -c "magisk --denylist disable" || true
-          adb shell su -c "magisk --denylist add com.google.android.gms"
-          adb shell su -c "magisk --denylist add com.google.android.gms com.google.android.gms.unstable"
-          adb shell su -c "magisk --denylist add com.google.android.gms com.google.android.gms.persistent"
-          adb shell su -c "magisk --denylist add com.android.vending"
+          set +e
+          ./asroot "magisk --sqlite \"INSERT OR REPLACE INTO settings (key,value) VALUES('zygisk',1)\""
+          echo "zygisk setting rc=$?"
+          ./asroot "magisk --denylist disable"; echo "denylist disable rc=$?"
+          ./asroot "magisk --denylist add com.google.android.gms"
+          ./asroot "magisk --denylist add com.google.android.gms com.google.android.gms.unstable"
+          ./asroot "magisk --denylist add com.google.android.gms com.google.android.gms.persistent"
+          ./asroot "magisk --denylist add com.android.vending"
+          set -e
           echo "--- settings ---"
-          adb shell su -c "magisk --sqlite \"SELECT * FROM settings\""
+          ./asroot "magisk --sqlite \"SELECT * FROM settings\""
           echo "--- denylist ---"
-          adb shell su -c "magisk --denylist ls"
+          ./asroot "magisk --denylist ls"
 
       - name: The veils and the borrowed names are laid in their true order
         run: |
           set -euo pipefail
           install_module() {
             adb push "$1" "/data/local/tmp/$1" >/dev/null
-            adb shell su -c "magisk --install-module /data/local/tmp/$1" | tail -5
+            ./asroot "magisk --install-module /data/local/tmp/$1" | tail -5
             adb shell rm -f "/data/local/tmp/$1"
           }
 
@@ -504,7 +539,7 @@ jobs:
 
           if [ -f EasySpoof.zip ]; then
             install_module EasySpoof.zip
-            echo "EasySpoof flashed (native + Build.* + LSPlant Java hooks)."
+            echo "easySpoof flashed with the generated target list."
           fi
 
           if [ -f DeviceSpoofLab.zip ]; then
@@ -519,15 +554,15 @@ jobs:
           sleep 15
 
           echo "--- module state ---"
-          adb shell su -c "ls /data/adb/modules/"
-          adb shell su -c "cat /data/adb/magisk/util_functions.sh >/dev/null"; echo "magisk env ok"
+          ./asroot "ls /data/adb/modules/"
+          ./asroot "cat /data/adb/magisk/util_functions.sh >/dev/null"; echo "magisk env ok"
 
           if [ -f AlwaysStrong.zip ]; then
             AS_DIR=/data/adb/modules/tricky_store
 
             if [ "$KEYBOX_MODE" = "custom" ]; then
-              adb shell su -c "sh $AS_DIR/as_store.sh set custom_keybox 1"
-              adb shell su -c "sh $AS_DIR/as_store.sh set auto_keybox 0"
+              ./asroot "sh $AS_DIR/as_store.sh set custom_keybox 1"
+              ./asroot "sh $AS_DIR/as_store.sh set auto_keybox 0"
               SRC_KEYBOX=""
               if [ -n "$CUSTOM_KEYBOX_B64" ]; then
                 printf '%s' "$CUSTOM_KEYBOX_B64" | base64 -d > /tmp/keybox.xml
@@ -553,45 +588,45 @@ jobs:
 
               if [ -n "$SRC_KEYBOX" ]; then
                 adb push "$SRC_KEYBOX" /data/local/tmp/keybox.xml >/dev/null
-                adb shell su -c "cp /data/local/tmp/keybox.xml /data/adb/tricky_store/keybox.xml"
-                adb shell su -c "chmod 600 /data/adb/tricky_store/keybox.xml"
-                adb shell su -c "rm -f /data/local/tmp/keybox.xml"
-                adb shell su -c "chown 0:0 /data/adb/tricky_store/keybox.xml" || true
+                ./asroot "cp /data/local/tmp/keybox.xml /data/adb/tricky_store/keybox.xml"
+                ./asroot "chmod 600 /data/adb/tricky_store/keybox.xml"
+                adb shell rm -f /data/local/tmp/keybox.xml
+                ./asroot "chown 0:0 /data/adb/tricky_store/keybox.xml" || true
                 [ "$SRC_KEYBOX" = "/tmp/keybox.xml" ] && rm -f /tmp/keybox.xml
                 echo "Keybox installed ($(wc -c < "$SRC_KEYBOX" 2>/dev/null || echo '?') bytes)"
               fi
             else
-              adb shell su -c "sh $AS_DIR/as_store.sh set custom_keybox 0"
-              adb shell su -c "sh $AS_DIR/as_store.sh set auto_keybox 1"
-              adb shell su -c "sh $AS_DIR/as_store.sh set interval_sec 3600" || true
-              adb shell su -c "KEYBOX_BASE_URL='$KEYBOX_BASE_URL' sh $AS_DIR/keybox_fetch.sh" || \
+              ./asroot "sh $AS_DIR/as_store.sh set custom_keybox 0"
+              ./asroot "sh $AS_DIR/as_store.sh set auto_keybox 1"
+              ./asroot "sh $AS_DIR/as_store.sh set interval_sec 3600" || true
+              ./asroot "KEYBOX_BASE_URL='$KEYBOX_BASE_URL' sh $AS_DIR/keybox_fetch.sh" || \
                 echo "::warning::keybox auto-fetch failed; the hourly service will retry"
             fi
 
-            adb shell su -c "sh $AS_DIR/as_store.sh dump" || true
-            adb shell su -c "grep -c 'Keybox' /data/adb/tricky_store/keybox.xml" || true
-            adb shell su -c "wc -c < /data/adb/tricky_store/keybox.xml" || true
-            adb shell su -c "grep -c 'PRIVATE KEY' /data/adb/tricky_store/keybox.xml" || true
+            ./asroot "sh $AS_DIR/as_store.sh dump" || true
+            ./asroot "grep -c 'Keybox' /data/adb/tricky_store/keybox.xml" || true
+            ./asroot "wc -c < /data/adb/tricky_store/keybox.xml" || true
+            ./asroot "grep -c 'PRIVATE KEY' /data/adb/tricky_store/keybox.xml" || true
 
-            adb shell su -c "sh $AS_DIR/action.sh" || true
+            ./asroot "sh $AS_DIR/action.sh" || true
             sleep 20
-            adb shell su -c "cat /data/adb/tricky_store/target.txt" || true
-            adb shell su -c "ls -l /data/adb/tricky_store/keybox.xml" || true
+            ./asroot "cat /data/adb/tricky_store/target.txt" || true
+            ./asroot "ls -l /data/adb/tricky_store/keybox.xml" || true
           fi
 
           if [ -f EasySpoof.zip ]; then
             ES_DIR=/data/adb/modules/easyspoof_zygisk
-            adb shell su -c "cat $ES_DIR/targets.txt" || true
+            ./asroot "cat $ES_DIR/targets.txt" || true
             if [ -f AlwaysStrong.zip ]; then
               tr ',' '\n' <<< "$TARGET_PACKAGES" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | sed '/^$/d' | while read -r p; do
-                adb shell su -c "echo -e '$p\toff' >> /data/adb/tricky_store/alwaysstrong/apps.map" || true
+                ./asroot "printf '%s\toff\n' '$p' >> /data/adb/tricky_store/alwaysstrong/apps.map" || true
               done
-              adb shell su -c "sh /data/adb/modules/tricky_store/action.sh" || true
-              adb shell su -c "cat /data/adb/tricky_store/target.txt" || true
+              ./asroot "sh /data/adb/modules/tricky_store/action.sh" || true
+              ./asroot "cat /data/adb/tricky_store/target.txt" || true
             fi
           fi
 
-          adb shell su -c "getprop ro.product.model; getprop ro.product.brand; getprop ro.build.fingerprint" || true
+          ./asroot "getprop ro.product.model; getprop ro.product.brand; getprop ro.build.fingerprint" || true
 
       - name: A bridge is built where shadow meets the morning light
         run: |
