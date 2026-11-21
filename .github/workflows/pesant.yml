@@ -1,288 +1,261 @@
 name: A Phantom Device Stirs Behind the Veil
 
-on: workflow_dispatch
+on:
+  workflow_dispatch:
 
 jobs:
   phantom:
+    name: The weaver crafts a vessel from the mist
     runs-on: ubuntu-latest
-
     env:
       ANDROID_API: 31
       DEVICE_ID: pixel_5
       ARCH: x86_64
-      AVD_NAME: Pixel5_API31_GooglePlay_Rooted
+      AVD_NAME: Pixel5_API31_Rooted
       MAGISK_VERSION: v26.4
 
     steps:
 
-      - name: Awaken the iron gate that guards the core
-        run: |
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-          sudo udevadm control --reload-rules
-          sudo udevadm trigger --name-match=kvm
+      # ── 1 ────────────────────────────────────────────────────────────────
+      - name: The loom is set, the ancient gears begin to turn
+        uses: actions/checkout@v4
 
-      - name: Summon the libraries from the outer store
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            xvfb \
-            x11vnc \
-            xterm \
-            libpulse0 \
-            libnss3 \
-            libxcomposite1 \
-            libxcursor1 \
-            libxrandr2 \
-            libxss1 \
-            libxtst6 \
-            unzip \
-            openssl \
-            sqlite3
-
-      - name: Forge the anvil upon which the code shall run
-        uses: actions/setup-java@v4
-        with:
-          java-version: '17'
-          distribution: 'temurin'
-
-      - name: Raise the scaffolding of the Android throne
-        uses: android-actions/setup-android@v4
-        with:
-          packages: 'platform-tools emulator'
-
-      - name: Carve the image from the mountain of API thirty-one
-        run: |
-          sdkmanager --install \
-            "platforms;android-31" \
-            "system-images;android-31;google_apis_playstore;x86_64"
-          yes | sdkmanager --licenses
-
-      - name: Shape the vessel in the form of Pixel Five
-        run: |
-          echo "no" | avdmanager create avd \
-            --name "${{ env.AVD_NAME }}" \
-            --package "system-images;android-31;google_apis_playstore;x86_64" \
-            --device "pixel_5" \
-            --force
-
-      - name: Mint the password anew with every dawning run
-        run: |
-          VNC_PASS=$(openssl rand -base64 6 | tr -dc 'a-zA-Z0-9' | head -c 8)
-          echo "VNC_PASS=$VNC_PASS" >> $GITHUB_ENV
-          echo "========================================"
-          echo " PASSWORD FOR THIS RUN : $VNC_PASS"
-          echo " Save this — it will not appear again"
-          echo "========================================"
-
-      - name: Fetch the crown that grants dominion over all
-        run: |
-          wget -q \
-            https://github.com/topjohnwu/Magisk/releases/download/${{ env.MAGISK_VERSION }}/Magisk-${{ env.MAGISK_VERSION }}.apk \
-            -O Magisk.apk
-
-      - name: Call the root-patcher down from ejfkdev's hall
-        run: |
-          wget -q \
-            https://github.com/ejfkdev/avdroot/releases/latest/download/avdroot-linux-amd64 \
-            -O avdroot
-          chmod +x avdroot
-
-      - name: Seek the seal of AlwaysStrong to forge our TEE
-        run: |
-          wget -q \
-            https://github.com/BloodCorrupt/AlwaysStrong/releases/latest/download/AlwaysStrong.zip \
-            -O AlwaysStrong.zip
-
-      - name: Draw the shadow cloak that hides the root from sight
-        run: |
-          wget -q \
-            https://github.com/LSPosed/LSPosed.github.io/releases/latest/download/Shamiko-v1.0.zip \
-            -O Shamiko.zip
-
-      - name: Breathe a Pixel soul into the nameless device
-        run: |
-          wget -q \
-            https://github.com/yubunus/DeviceSpoofLab-Magisk/releases/latest/download/DeviceSpoofLab.zip \
-            -O DeviceSpoofLab.zip
-
-      - name: Cloak the radio bones in digits never seen before
-        run: |
-          wget -q \
-            https://github.com/TOMMASO26175/easySpoof/releases/latest/download/EasySpoof-Zygisk.zip \
-            -O EasySpoof.zip
-
-      - name: Let the root-blade pierce the ramdisk to the bone
-        run: |
-          ./avdroot patch \
-            --avd "${{ env.AVD_NAME }}" \
-            --magisk Magisk.apk \
-            --yes
-
-      - name: Conjure the phantom screen where none can see alone
-        run: |
-          Xvfb :1 -screen 0 1280x800x24 &
-          echo "DISPLAY=:1" >> $GITHUB_ENV
-          sleep 2
-
-      - name: Breathe life into the sleeping silicon mind
-        run: |
-          $ANDROID_HOME/emulator/emulator \
-            -avd ${{ env.AVD_NAME }} \
-            -gpu swiftshader_indirect \
-            -no-snapshot \
-            -no-audio \
-            -qemu -enable-kvm > boot.log 2>&1 &
-
-          adb wait-for-device
-
-          until adb shell getprop sys.boot_completed 2>/dev/null | grep -m 1 '1'; do
-            sleep 5
-          done
-          echo "The device has stirred and opened its eye."
-
-      - name: Plant the Magisk seed within the woken find
-        run: |
-          ./avdroot install --magisk Magisk.apk
-          sleep 5
-
-      # ── LAYER 1 ── AlwaysStrong
-      - name: First seal the gates of STRONG with AlwaysStrong's fire
-        run: |
-          adb push AlwaysStrong.zip /sdcard/AlwaysStrong.zip
-          adb shell su -c "magisk --install-module /sdcard/AlwaysStrong.zip"
-
-      - name: Rest and let the first seal settle into dust
-        run: |
-          adb reboot
-          adb wait-for-device
-          until adb shell getprop sys.boot_completed 2>/dev/null | grep -m 1 '1'; do
-            sleep 5
-          done
-          echo "The first seal holds."
-
-      - name: Ignite the keybox action before the gates grow cold
-        run: |
-          adb shell su -c "sh /data/adb/modules/AlwaysStrong/action.sh" || true
-          sleep 10
-
-      - name: Carve Zygisk and DenyList into the Magisk stone
-        run: |
-          adb shell su -c "magisk --sqlite \"UPDATE settings SET value=1 WHERE key='zygisk'\""
-          adb shell su -c "magisk --sqlite \"UPDATE settings SET value=1 WHERE key='denylist'\""
-          adb shell su -c "magisk --sqlite \"SELECT key, value FROM settings WHERE key IN ('zygisk','denylist')\""
-
-      - name: Bind the GMS names into the DenyList's keep
-        run: |
-          adb shell su -c "magisk --denylist add com.google.android.gms"
-          adb shell su -c "magisk --denylist add com.google.android.gms.unstable"
-          adb shell su -c "magisk --denylist add com.google.android.gms.persistent"
-          adb shell su -c "magisk --denylist add com.android.vending"
-          adb shell su -c "magisk --denylist ls"
-
-      # ── LAYER 2 ── Shamiko
-      - name: Veil the root in Shamiko's ever-darkened sleep
-        run: |
-          adb push Shamiko.zip /sdcard/Shamiko.zip
-          adb shell su -c "magisk --install-module /sdcard/Shamiko.zip"
-
-      - name: Reboot and let the shadow swallow what was known
-        run: |
-          adb reboot
-          adb wait-for-device
-          until adb shell getprop sys.boot_completed 2>/dev/null | grep -m 1 '1'; do
-            sleep 5
-          done
-          echo "The shadow has fallen."
-
-      # ── LAYER 3 ── DeviceSpoofLab
-      - name: Then dress the ghost in Pixel's name and all its guise
-        run: |
-          adb push DeviceSpoofLab.zip /sdcard/DeviceSpoofLab.zip
-          adb shell su -c "magisk --install-module /sdcard/DeviceSpoofLab.zip"
-
-      - name: Reboot again and let the Pixel name arise
-        run: |
-          adb reboot
-          adb wait-for-device
-          until adb shell getprop sys.boot_completed 2>/dev/null | grep -m 1 '1'; do
-            sleep 5
-          done
-          echo "The Pixel name breathes."
-
-      # ── LAYER 4 ── easySpoof
-      - name: Last cloak the IMEI in a face that none can place
-        run: |
-          adb push EasySpoof.zip /sdcard/EasySpoof.zip
-          adb shell su -c "magisk --install-module /sdcard/EasySpoof.zip"
-
-      - name: Reboot once more and step into a stranger's face
-        run: |
-          adb reboot
-          adb wait-for-device
-          until adb shell getprop sys.boot_completed 2>/dev/null | grep -m 1 '1'; do
-            sleep 5
-          done
-          echo "All four layers breathe as one."
-
-      - name: Verify all layers breathe beneath the final sun
-        run: |
-          echo "========================================"
-          echo "=== Root ==="
-          adb shell su -c "whoami"
-          echo "=== Zygisk ==="
-          adb shell su -c "magisk --sqlite \"SELECT key, value FROM settings WHERE key='zygisk'\""
-          echo "=== DenyList ==="
-          adb shell su -c "magisk --sqlite \"SELECT key, value FROM settings WHERE key='denylist'\""
-          echo "=== DenyList Entries ==="
-          adb shell su -c "magisk --denylist ls"
-          echo "=== Active Modules ==="
-          adb shell su -c "magisk --list"
-          echo "=== Identity ==="
-          adb shell getprop ro.product.model
-          adb shell getprop ro.product.manufacturer
-          adb shell getprop ro.product.name
-          adb shell getprop ro.product.brand
-          echo "=== Integrity Log ==="
-          adb shell su -c "logcat -d | grep -i 'PIF\|integrity\|keybox'" || true
-          echo "========================================"
-
-      - name: Open the eye of sight upon the phantom pane
-        run: |
-          x11vnc \
-            -display :1 \
-            -passwd "${{ env.VNC_PASS }}" \
-            -rfbport 5900 \
-            -forever \
-            -shared \
-            -bg \
-            -o sight.log
-          sleep 2
-
-      - name: Extend the hand of Tailscale through the dark domain
+      # ── 2 ────────────────────────────────────────────────────────────────
+      - name: A slender thread is cast across the hidden sea
         uses: tailscale/github-action@v2
         with:
           authkey: ${{ secrets.TAILSCALE_AUTH_KEY }}
 
-      - name: Inscribe the gate address upon the runner's scroll
-        run: |
-          TAILSCALE_IP=$(tailscale ip -4)
-          echo "========================================"
-          echo " Device    : Pixel 5 (pixel_5)"
-          echo " Android   : 12 (API 31)"
-          echo " Image     : google_apis_playstore"
-          echo " Root      : Magisk ${{ env.MAGISK_VERSION }}"
-          echo " Layer 1   : AlwaysStrong (TEE + STRONG integrity)"
-          echo " Layer 2   : Shamiko (root concealed from GMS)"
-          echo " Layer 3   : DeviceSpoofLab (full Pixel identity)"
-          echo " Layer 4   : easySpoof (IMEI, MEID, IMSI, ICCID)"
-          echo " Zygisk    : enabled"
-          echo " DenyList  : enforced"
-          echo " Address   : $TAILSCALE_IP:5900"
-          echo " Password  : ${{ env.VNC_PASS }}"
-          echo "========================================"
-          echo " Connect via Tailscale then open your"
-          echo " viewing client and sign into the store"
-          echo "========================================"
+      # ── 3 ────────────────────────────────────────────────────────────────
+      - name: A foundation laid in stone to hold the coming weight
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
 
-      - name: Hold the vigil till the final hour reclaims the night
-        run: sleep 21600
+      # ── 4 ────────────────────────────────────────────────────────────────
+      - name: The earth is tilled and salted for the work ahead
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y \
+            qemu-kvm libvirt-daemon-system libvirt-clients \
+            bridge-utils x11vnc xvfb cpu-checker file curl wget jq
+          sudo adduser "$USER" libvirt
+          sudo adduser "$USER" kvm
+          sudo chmod 666 /dev/kvm
+          echo "KVM ready: $(kvm-ok 2>&1 | head -1)"
+
+      # ── 5 ────────────────────────────────────────────────────────────────
+      - name: The library of ancient thoughts is opened wide
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools emulator'
+
+      # ── 6 ────────────────────────────────────────────────────────────────
+      - name: A glass is cast to hold the light of distant stars
+        run: |
+          sdkmanager --install \
+            "platforms;android-${{ env.ANDROID_API }}" \
+            "system-images;android-${{ env.ANDROID_API }};google_apis_playstore;${{ env.ARCH }}"
+          yes | sdkmanager --licenses
+
+          # Inject missing devices.xml that newer system images omit
+          SYSIMG="$ANDROID_SDK_ROOT/system-images/android-${{ env.ANDROID_API }}/google_apis_playstore/${{ env.ARCH }}"
+          if [ ! -f "$SYSIMG/devices.xml" ]; then
+            echo '<?xml version="1.0" encoding="UTF-8"?><d:devices xmlns:d="http://schemas.android.com/sdk/devices/1" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"/>' \
+              > "$SYSIMG/devices.xml"
+            echo "devices.xml stub written."
+          fi
+
+          echo "no" | avdmanager create avd \
+            --name "${{ env.AVD_NAME }}" \
+            --package "system-images;android-${{ env.ANDROID_API }};google_apis_playstore;${{ env.ARCH }}" \
+            --device "${{ env.DEVICE_ID }}" \
+            --force
+          echo "Form sculpted and ready."
+
+      # ── 7 ────────────────────────────────────────────────────────────────
+      - name: The relics are gathered from the outer dark
+        run: |
+          # Magisk
+          wget -q "https://github.com/topjohnwu/Magisk/releases/download/${{ env.MAGISK_VERSION }}/Magisk-${{ env.MAGISK_VERSION }}.apk" \
+            -O Magisk.apk
+
+          # avdroot v0.1.1 (single-pass, --no-install flag)
+          wget -q "https://github.com/ejfkdev/avdroot/releases/download/v0.1.1/avdroot-linux-amd64" \
+            -O avdroot
+          chmod +x avdroot
+
+          # AlwaysStrong v1.0.6.1 — now on GitLab, pinned direct URL
+          wget -q "https://gitlab.com/Evokerr/AlwaysStrong/-/releases/v1.0.6.1/downloads/AlwaysStrong-v1.0.6.1.zip" \
+            -O AlwaysStrong.zip
+
+          # Shamiko v1.2.5 — pinned direct URL (tag shamiko-414)
+          wget -q "https://github.com/LSPosed/LSPosed.github.io/releases/download/shamiko-414/Shamiko-v1.2.5-414-release.zip" \
+            -O Shamiko.zip
+
+          # DeviceSpoofLab — resolve latest via GitHub API
+          DSL_URL=$(curl -s https://api.github.com/repos/yubunus/DeviceSpoofLab-Magisk/releases/latest \
+            | jq -r '.assets[] | select(.name | endswith(".zip")) | .browser_download_url' | head -1)
+          wget -q "$DSL_URL" -O DeviceSpoofLab.zip
+
+          # easySpoof — resolve latest via GitHub API
+          ES_URL=$(curl -s https://api.github.com/repos/TOMMASO26175/easySpoof/releases/latest \
+            | jq -r '.assets[] | select(.name | endswith(".zip")) | .browser_download_url' | head -1)
+          wget -q "$ES_URL" -O EasySpoof.zip
+
+          # Validate — fail fast if any file is an HTML error page
+          for f in Magisk.apk AlwaysStrong.zip Shamiko.zip DeviceSpoofLab.zip EasySpoof.zip; do
+            if file "$f" | grep -qi "html"; then
+              echo "RELIC MISSING OR CORRUPTED: $f"
+              exit 1
+            fi
+            echo "$f — confirmed solid."
+          done
+
+      # ── 8 ────────────────────────────────────────────────────────────────
+      - name: The first great seal is broken, binding root to core
+        run: |
+          # avdroot v0.1.1: single-pass, --no-install writes full Magisk env
+          ./avdroot patch \
+            --avd "${{ env.AVD_NAME }}" \
+            --magisk Magisk.apk \
+            --no-install \
+            --yes
+          echo "The seal has been pressed into the clay."
+
+      # ── 9 ────────────────────────────────────────────────────────────────
+      - name: The spirit wakes within the chamber of the deep
+        run: |
+          # Generate VNC password (8 chars, x11vnc hard limit)
+          VNC_PASS=$(openssl rand -base64 6 | tr -dc 'a-zA-Z0-9' | head -c 8)
+          echo "VNC_PASS=$VNC_PASS" >> "$GITHUB_ENV"
+
+          # Write password to file — avoids plaintext in process list
+          echo "$VNC_PASS" > /tmp/vncpass.txt
+
+          # Start virtual display
+          Xvfb :1 -screen 0 1080x1920x24 &
+          sleep 2
+
+          # Start the vessel
+          DISPLAY=:1 $ANDROID_HOME/emulator/emulator \
+            -avd "${{ env.AVD_NAME }}" \
+            -no-audio \
+            -no-boot-anim \
+            -accel on \
+            -gpu swiftshader_indirect \
+            -no-snapshot \
+            -wipe-data &
+
+          echo "Waiting for the first sign of life..."
+          adb wait-for-device
+          until adb shell getprop sys.boot_completed 2>/dev/null | grep -m1 "^1$"; do
+            sleep 5
+          done
+          sleep 15
+          echo "The first breath has been drawn."
+
+      # ── 10 ───────────────────────────────────────────────────────────────
+      - name: The inner fortress takes its first layer of iron
+        run: |
+          adb push AlwaysStrong.zip /data/local/tmp/
+          adb shell su -c "magisk --install-module /data/local/tmp/AlwaysStrong.zip"
+          echo "First layer folded in. Resting before the next breath..."
+          adb reboot
+          adb wait-for-device
+          until adb shell getprop sys.boot_completed 2>/dev/null | grep -m1 "^1$"; do
+            sleep 5
+          done
+          sleep 15
+
+          # Discover actual module folder name — do not assume
+          MODULE_DIR=$(adb shell su -c "ls /data/adb/modules/" | tr -d '\r' | grep -i always | head -1)
+          echo "Keybox whispered at: /data/adb/modules/$MODULE_DIR/action.sh"
+          adb shell su -c "sh /data/adb/modules/${MODULE_DIR}/action.sh" || true
+          sleep 10
+
+          # Enable Zygisk
+          adb shell su -c "magisk --sqlite \"UPDATE settings SET value=1 WHERE key='zygisk'\""
+
+          # NOTE: DenyList enforcement set to 0 — Shamiko manages hiding itself
+          # Shamiko reads the DenyList but requires enforcement OFF
+          adb shell su -c "magisk --sqlite \"UPDATE settings SET value=0 WHERE key='denylist'\""
+
+          # Populate DenyList entries (Shamiko will hide these)
+          adb shell su -c "magisk --denylist add com.google.android.gms"
+          adb shell su -c "magisk --denylist add com.google.android.gms.unstable"
+          adb shell su -c "magisk --denylist add com.google.android.gms.persistent"
+          adb shell su -c "magisk --denylist add com.android.vending"
+          echo "The first iron layer is set."
+
+      # ── 11 ───────────────────────────────────────────────────────────────
+      - name: The second veil descends to mask the true intent
+        run: |
+          adb push Shamiko.zip /data/local/tmp/
+          adb shell su -c "magisk --install-module /data/local/tmp/Shamiko.zip"
+          echo "Second veil drawn. Waiting for stillness..."
+          adb reboot
+          adb wait-for-device
+          until adb shell getprop sys.boot_completed 2>/dev/null | grep -m1 "^1$"; do
+            sleep 5
+          done
+          sleep 15
+          echo "The second veil holds."
+
+      # ── 12 ───────────────────────────────────────────────────────────────
+      - name: The third reflection shifts, a borrowed name is lent
+        run: |
+          adb push DeviceSpoofLab.zip /data/local/tmp/
+          adb shell su -c "magisk --install-module /data/local/tmp/DeviceSpoofLab.zip"
+          echo "Third face carved. Letting the stone cool..."
+          adb reboot
+          adb wait-for-device
+          until adb shell getprop sys.boot_completed 2>/dev/null | grep -m1 "^1$"; do
+            sleep 5
+          done
+          sleep 15
+          echo "The borrowed name has settled."
+
+      # ── 13 ───────────────────────────────────────────────────────────────
+      - name: The final mark is etched, the cipher now complete
+        run: |
+          adb push EasySpoof.zip /data/local/tmp/
+          adb shell su -c "magisk --install-module /data/local/tmp/EasySpoof.zip"
+          echo "Final mark pressed. One last breath..."
+          adb reboot
+          adb wait-for-device
+          until adb shell getprop sys.boot_completed 2>/dev/null | grep -m1 "^1$"; do
+            sleep 5
+          done
+          sleep 15
+          echo "All four marks are sealed. The form is whole."
+
+      # ── 14 ───────────────────────────────────────────────────────────────
+      - name: A bridge is built where shadow meets the morning light
+        run: |
+          # Start x11vnc — password from file, never on command line
+          x11vnc \
+            -display :1 \
+            -passwdfile /tmp/vncpass.txt \
+            -rfbport 5900 \
+            -forever \
+            -shared \
+            -bg \
+            -o /tmp/sight.log
+
+          TS_IP=$(tailscale ip -4)
+
+          echo ""
+          echo "════════════════════════════════════════════════════════"
+          echo "  THE PATHWAY IS OPEN — YOUR WINDOW INTO THE OTHER SIDE"
+          echo "════════════════════════════════════════════════════════"
+          echo "  ADDRESS  :  ${TS_IP}:5900"
+          echo "  CIPHER   :  ${{ env.VNC_PASS }}"
+          echo "════════════════════════════════════════════════════════"
+          echo "  Open your VNC client, enter the address and cipher."
+          echo "  Sign into the Play Store when the display appears."
+          echo "  This window holds open until the sixth hour passes."
+          echo "════════════════════════════════════════════════════════"
+          echo ""
+          sleep 21600
