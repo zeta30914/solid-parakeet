@@ -455,9 +455,14 @@ jobs:
           #!/usr/bin/env bash
           set -uo pipefail
           cmd="${1:?asroot: no command given}"
+          verbose="${ASROOT_VERBOSE:-0}"
+
           tmp=$(mktemp)
           printf '%s\n' "$cmd" > "$tmp"
-          adb push "$tmp" /data/local/tmp/asroot.sh >/dev/null 2>&1 || { echo "asroot: push failed" >&2; rm -f "$tmp"; exit 1; }
+          if ! adb push "$tmp" /data/local/tmp/asroot.sh >/dev/null 2>&1; then
+            echo "asroot: could not stage the command on the device" >&2
+            rm -f "$tmp"; exit 1
+          fi
           rm -f "$tmp"
           timeout 20 adb shell chmod 644 /data/local/tmp/asroot.sh >/dev/null 2>&1 || true
           script="sh /data/local/tmp/asroot.sh"
@@ -466,41 +471,49 @@ jobs:
           shelluid() { timeout 25 adb shell id -u 2>/dev/null | tr -d '\r'; }
 
           try_route() {
-            case "$1" in
+            local name="$1" bin="$2"
+            case "$name" in
               adbroot)
                 if [ "$(shelluid)" != "0" ]; then
                   timeout 40 adb root >/dev/null 2>&1 || true
                   timeout 60 adb wait-for-device >/dev/null 2>&1 || true
                 fi
                 [ "$(shelluid)" = "0" ] || return 1
-                timeout 180 adb shell "$script"
+                timeout 240 adb shell "$script"
                 ;;
-              magisk-su)   timeout 180 adb shell "$2 -c '$script'" ;;
-              magisk-applet) timeout 180 adb shell "$2 su -c '$script'" ;;
-              aosp-su)     timeout 180 adb shell "echo '$script' | $2 0" ;;
+              magisk-su)     timeout 240 adb shell "$bin -c '$script'" ;;
+              magisk-applet) timeout 240 adb shell "$bin su -c '$script'" ;;
+              aosp-su)       timeout 240 adb shell "echo '$script' | $bin 0" ;;
             esac
           }
 
           routes=(adbroot)
-          has /debug_ramdisk/su   && routes+=("magisk-su|/debug_ramdisk/su")
+          has /debug_ramdisk/su       && routes+=("magisk-su|/debug_ramdisk/su")
+          has /data/adb/magisk/su     && routes+=("magisk-su|/data/adb/magisk/su")
+          has /debug_ramdisk/magisk   && routes+=("magisk-applet|/debug_ramdisk/magisk")
           has /data/adb/magisk/magisk && routes+=("magisk-applet|/data/adb/magisk/magisk")
-          has /sbin/magisk        && routes+=("magisk-applet|/sbin/magisk")
-          has /system/xbin/su     && routes+=("aosp-su|/system/xbin/su")
-          has /system/bin/su      && routes+=("aosp-su|/system/bin/su")
+          has /system/xbin/su         && routes+=("aosp-su|/system/xbin/su")
+          has /system/bin/su          && routes+=("aosp-su|/system/bin/su")
 
-          for route in "${routes[@]}"; do
-            name="${route%%|*}"
-            bin=""
-            [ "$name" = "$route" ] || bin="${route#*|}"
-            out=$(try_route "$name" "$bin" 2>/dev/null)
-            rc=$?
-            if [ $rc -eq 0 ] && [ -n "$out" ]; then
-              printf '%s' "$out"
-              echo "$name${bin:+ ($bin)}" > /tmp/asroot.route
-              exit 0
-            fi
+          report=""
+          for pass in 1 2 3; do
+            for route in "${routes[@]}"; do
+              name="${route%%|*}"
+              bin=""
+              [ "$name" = "$route" ] || bin="${route#*|}"
+              out=$(try_route "$name" "$bin" 2>&1)
+              rc=$?
+              if [ $rc -eq 0 ] && [ -n "$out" ] && ! printf '%s' "$out" | grep -q 'asroot: \|not found\|Permission denied\|invalid uid'; then
+                printf '%s' "$out"
+                echo "$name${bin:+ ($bin)}" > /tmp/asroot.route
+                exit 0
+              fi
+              report="${report}${report:+$'\n'}  ${route} -> rc=${rc}: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-160)"
+            done
+            [ "$pass" -lt 3 ] && sleep 10
           done
-          echo "asroot: no route to root worked: ${routes[*]}" >&2
+          echo "asroot: no route to root worked" >&2
+          printf '%s\n' "$report" >&2
           exit 1
           ROOTWRAP
           chmod +x asroot
