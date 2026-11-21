@@ -617,15 +617,37 @@ jobs:
           echo "Phonesky.apk: $(wc -c < /tmp/psx/Phonesky.apk) bytes"
           unzip -l /tmp/psx/Phonesky.apk | tail -3
 
-          echo "--- making /system writable on the rootable image ---"
+          echo "--- making the system partitions writable ---"
           adb root >/dev/null 2>&1 || true
           sleep 3
           adb wait-for-device || true
           adb remount || { echo "::error::adb remount failed - the emulator needs -writable-system"; exit 1; }
+          echo "remount prepared the overlay; it only takes effect after a reboot"
+          adb reboot || true
+          sleep 10
+          adb wait-for-device || true
+          for _ in $(seq 1 60); do
+            [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ] && break
+            sleep 5
+          done
+          adb root >/dev/null 2>&1 || true
+          sleep 3
+          adb wait-for-device || true
+          ./asroot "mount | grep -E ' /(system|product) '" || true
 
-          ./asroot "mkdir -p /system/priv-app/Phonesky"
-          adb push /tmp/psx/Phonesky.apk /system/priv-app/Phonesky/Phonesky.apk
-          ./asroot "chown 0:0 /system/priv-app/Phonesky/Phonesky.apk; chmod 644 /system/priv-app/Phonesky/Phonesky.apk; restorecon -R /system/priv-app/Phonesky"
+          TARGET=/product/priv-app/Phonesky
+          if ! ./asroot "mkdir -p $TARGET && echo ok" 2>/dev/null | tr -d '\r' | grep -q ok; then
+            echo "::warning::$TARGET is not writable, trying /system"
+            TARGET=/system/priv-app/Phonesky
+            if ! ./asroot "mkdir -p $TARGET && echo ok" 2>/dev/null | tr -d '\r' | grep -q ok; then
+              echo "::error::neither /product nor /system became writable after the remount reboot"
+              ./asroot "mount | grep -E ' /(system|product) '" || true
+              exit 1
+            fi
+          fi
+          echo "installing into $TARGET"
+          adb push /tmp/psx/Phonesky.apk "$TARGET/Phonesky.apk"
+          ./asroot "chown 0:0 $TARGET/Phonesky.apk; chmod 644 $TARGET/Phonesky.apk; restorecon -R $TARGET"
 
           for x in /tmp/psx/privapp-permissions-google*.xml; do
             [ -f "$x" ] || continue
