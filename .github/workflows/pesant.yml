@@ -9,8 +9,8 @@ on:
         type: choice
         options: ['31', '33', '34', '35', '36']
       magisk_version:
-        description: 'Magisk tag to patch the ramdisk with'
-        default: 'v31.1'
+        description: 'Magisk tag (v31.x is incompatible with avdroot: no assets/stub.apk)'
+        default: 'v30.7'
         type: string
       identity_layer:
         description: 'Secondary-identifier spoofing layer'
@@ -96,7 +96,7 @@ jobs:
           set -euo pipefail
           echo "--- disk before ---"
           df -h / /home 2>/dev/null || true
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android/sdk/ndk \
+          sudo rm -rf /usr/share/dotnet /opt/ghc \
             /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/local/lib/node_modules \
             /opt/hostedtoolcache/go /opt/hostedtoolcache/PyPy /opt/hostedtoolcache/node 2>/dev/null || true
           sudo apt-get clean
@@ -252,6 +252,14 @@ jobs:
           fail() { echo "::error::$1"; exit 1; }
 
           wget -q --tries=3 "https://github.com/topjohnwu/Magisk/releases/download/${MAGISK_VERSION}/Magisk-${MAGISK_VERSION}.apk" -O Magisk.apk
+          [ -s Magisk.apk ] || fail "Magisk.apk download failed"
+          unzip -l Magisk.apk | grep -q 'assets/stub.apk' || {
+            echo "::error::Magisk ${MAGISK_VERSION} has no assets/stub.apk"
+            echo "::error::avdroot v0.1.1 requires it (Magisk v31.x removed the stub app)"
+            echo "::error::use magisk_version=v30.7 or v30.6"
+            exit 1
+          }
+          unzip -l Magisk.apk | grep -q 'assets/util_functions.sh' || fail "Magisk.apk lacks assets/util_functions.sh"
 
           wget -q --tries=3 "https://github.com/ejfkdev/avdroot/releases/download/v0.1.1/avdroot_linux_amd64" -O avdroot
           chmod +x avdroot
