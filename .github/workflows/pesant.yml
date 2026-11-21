@@ -131,7 +131,7 @@ jobs:
             qemu-system-x86 cpu-checker x11vnc xvfb x11-utils xdotool ffmpeg \
             xfce4 xfce4-terminal xfce4-taskmanager dbus-x11 htop neofetch \
             fonts-dejavu adwaita-icon-theme \
-            file curl wget jq unzip openssl \
+            file curl wget jq unzip openssl aapt android-sdk-libsparse-utils e2fsprogs \
             libpulse0 libx11-6 libxcb1 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 \
             libxcb-randr0 libxcb-render-util0 libxcb-shape0 libxcb-xfixes0 \
             libxcb-xinerama0 libxcb-xkb1 libxkbcommon0 libxkbcommon-x11-0 \
@@ -343,7 +343,7 @@ jobs:
           emulator -version 2>&1 | head -3 || true
           adb version || true
 
-          BA="-no-audio -no-boot-anim -no-window -no-metrics -gpu swiftshader_indirect -no-snapshot -wipe-data -partition-size 4096"
+          BA="-no-audio -no-boot-anim -no-window -no-metrics -gpu swiftshader_indirect -no-snapshot -wipe-data -partition-size 4096 -writable-system"
           launch() {
             echo "launching: emulator -avd $AVD_NAME $BA $1"
             nohup emulator -avd "$AVD_NAME" $BA $1 > /tmp/emulator.log 2>&1 &
@@ -441,7 +441,7 @@ jobs:
             --no-install \
             --yes \
             --timeout "$BOOT_TIMEOUT" \
-            --emulator-args "-no-audio -no-boot-anim -no-window -no-metrics -gpu swiftshader_indirect -no-snapshot -partition-size 4096 $ACCEL"
+            --emulator-args "-no-audio -no-boot-anim -no-window -no-metrics -gpu swiftshader_indirect -no-snapshot -partition-size 4096 -writable-system $ACCEL"
           ROOT_RC=$?
           set -e
 
@@ -550,6 +550,116 @@ jobs:
             exit 1
           fi
           echo "Magisk's environment is complete."
+
+      - name: A merchant's stall is carried in from another market
+        run: |
+          set -euo pipefail
+          export PATH="$ANDROID_SDK_ROOT/emulator:$ANDROID_SDK_ROOT/platform-tools:$PATH"
+          echo "PLAYSTORE=0" >> "$GITHUB_ENV"
+
+          PSI="system-images;android-${ANDROID_API};google_apis_playstore;x86_64"
+          PSDIR="$ANDROID_SDK_ROOT/${PSI//;//}"
+          echo "--- fetching the playstore image only for the files it carries ---"
+          set +e
+          yes | sdkmanager --licenses >/dev/null 2>&1
+          sdkmanager --install "$PSI" >/tmp/ps-sdk.log 2>&1
+          echo "sdkmanager rc=$?"
+          set -e
+          ls "$PSDIR" 2>/dev/null | head -20 || { echo "::error::the playstore image did not download"; tail -20 /tmp/ps-sdk.log; exit 1; }
+
+          IMG=""
+          for cand in system.img system-qemu.img; do
+            [ -f "$PSDIR/$cand" ] && { IMG="$PSDIR/$cand"; break; }
+          done
+          [ -n "$IMG" ] || { echo "::error::no system image inside $PSDIR"; ls -la "$PSDIR"; exit 1; }
+          echo "image: $IMG ($(du -h "$IMG" | cut -f1))"
+
+          RAW=/tmp/ps.raw
+          rm -f "$RAW"
+          if simg2img "$IMG" "$RAW" 2>/dev/null; then echo "sparse image converted to raw"; else cp "$IMG" "$RAW"; echo "image copied as-is"; fi
+
+          mkdir -p /tmp/psx
+          FOUND=0
+          sudo mkdir -p /mnt/ps
+          if sudo mount -o ro,loop "$RAW" /mnt/ps 2>/dev/null; then
+            echo "mounted the system image read-only"
+            PK=$(sudo find /mnt/ps -name 'Phonesky.apk' 2>/dev/null | head -1)
+            if [ -n "$PK" ]; then
+              sudo cp "$PK" /tmp/psx/Phonesky.apk
+              echo "extracted $PK"
+              for x in $(sudo find /mnt/ps -name 'privapp-permissions-google*.xml' 2>/dev/null | head -5); do
+                sudo cp "$x" /tmp/psx/ || true
+                echo "extracted $(basename "$x")"
+              done
+              FOUND=1
+            fi
+            sudo umount /mnt/ps || true
+          fi
+          if [ "$FOUND" = "0" ]; then
+            echo "mount did not work; falling back to debugfs"
+            for base in /priv-app/Phonesky /system/priv-app/Phonesky; do
+              if debugfs -R "rdump $base /tmp/psx" "$RAW" >/dev/null 2>&1 && [ -s /tmp/psx/Phonesky.apk ]; then
+                echo "extracted $base via debugfs"; FOUND=1; break
+              fi
+            done
+            debugfs -R "rdump /etc/permissions /tmp/psx" "$RAW" >/dev/null 2>&1 || true
+          fi
+          [ "$FOUND" = "1" ] && [ -s /tmp/psx/Phonesky.apk ] || {
+            echo "::error::could not read Phonesky.apk out of the playstore image"
+            ls -la /tmp/psx || true
+            exit 1
+          }
+          unzip -l /tmp/psx/Phonesky.apk | tail -3
+          echo "Phonesky.apk: $(wc -c < /tmp/psx/Phonesky.apk) bytes"
+
+          echo "--- making /system writable ---"
+          adb root >/dev/null 2>&1 || true
+          sleep 3
+          adb wait-for-device || true
+          adb remount || { echo "::error::adb remount failed - the emulator needs -writable-system"; exit 1; }
+          ./asroot "mount | grep ' /system '" || true
+
+          echo "--- installing it as a privileged app ---"
+          ./asroot "mkdir -p /system/priv-app/Phonesky"
+          adb push /tmp/psx/Phonesky.apk /system/priv-app/Phonesky/Phonesky.apk
+          ./asroot "chown 0:0 /system/priv-app/Phonesky/Phonesky.apk; chmod 644 /system/priv-app/Phonesky/Phonesky.apk; restorecon -R /system/priv-app/Phonesky"
+
+          for x in /tmp/psx/privapp-permissions-google*.xml; do
+            [ -f "$x" ] || continue
+            name=$(basename "$x")
+            if ./asroot "test -f /system/etc/permissions/$name && echo yes" | tr -d '\r' | grep -qx yes; then
+              echo "$name already on the device - keeping it"
+            else
+              adb push "$x" "/system/etc/permissions/$name"
+              ./asroot "chown 0:0 /system/etc/permissions/$name; chmod 644 /system/etc/permissions/$name; restorecon /system/etc/permissions/$name"
+              echo "installed $name"
+            fi
+          done
+
+          echo "--- restarting Android so the package is scanned ---"
+          adb reboot || true
+          sleep 10
+          adb wait-for-device || true
+          for _ in $(seq 1 60); do
+            [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ] && break
+            sleep 5
+          done
+          adb shell getprop sys.boot_completed | tr -d '\r'
+
+          echo "--- did it register? ---"
+          if adb shell pm list packages 2>/dev/null | tr -d '\r' | grep -qx 'package:com.android.vending'; then
+            echo "Play Store is installed: com.android.vending"
+            adb shell dumpsys package com.android.vending | grep -m2 -E 'versionName|codePath' || true
+            adb shell am start -n com.android.vending/.AssetBrowserActivity >/dev/null 2>&1 \
+              || adb shell monkey -p com.android.vending -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1 || true
+            echo "PLAYSTORE=1" >> "$GITHUB_ENV"
+          else
+            echo "::warning::com.android.vending is not registered - the store did not install"
+            adb shell "ls -l /system/priv-app/Phonesky" || true
+            adb shell "logcat -d -b main | grep -i -m10 -E 'vending|PhoneSky|privapp'" || true
+            echo "::warning::everything else continues; the session is still usable without the store"
+            echo "PLAYSTORE=0" >> "$GITHUB_ENV"
+          fi
 
       - name: The hidden switches are found, and the eye is opened
         run: |
@@ -723,7 +833,7 @@ jobs:
 
           nohup emulator -avd "$AVD_NAME" \
             -no-audio -no-boot-anim -no-metrics -gpu swiftshader_indirect \
-            -no-snapshot -partition-size 4096 $ACCEL \
+            -no-snapshot -partition-size 4096 -writable-system -scale 0.45 $ACCEL \
             > /tmp/emulator-gui.log 2>&1 &
           echo $! > /tmp/emulator-gui.pid
           sleep 15
@@ -765,7 +875,24 @@ jobs:
             echo "  geometry: ${geo:-unknown}"
             echo "WINDOWED=1" >> "$GITHUB_ENV"
 
-            echo "--- opening a shell on the desktop ---"
+            echo "--- installing the button helper ---"
+          cat > /tmp/emu <<'EMU'
+          #!/usr/bin/env bash
+          case "${1:-help}" in
+            rotate)   adb emu rotate ;;
+            volup)    adb shell input keyevent 24 ;;
+            voldown)  adb shell input keyevent 25 ;;
+            power)    adb shell input keyevent 26 ;;
+            back)     adb shell input keyevent 4 ;;
+            home)     adb shell input keyevent 3 ;;
+            recents)  adb shell input keyevent 187 ;;
+            shot)     adb exec-out screencap -p > "$HOME/shot-$(date +%H%M%S).png" && ls -t "$HOME"/shot-*.png | head -1 ;;
+            *) echo "emu rotate|volup|voldown|power|back|home|recents|shot" ;;
+          esac
+          EMU
+          sudo install -m 755 /tmp/emu /usr/local/bin/emu
+
+          echo "--- opening a shell on the desktop ---"
             cat > /tmp/desk-shell.sh <<'DESKSH'
           clear
           echo "  Phantom device shell"
@@ -774,6 +901,8 @@ jobs:
           echo "  adb shell          - a shell inside Android"
           echo "  ./asroot '<cmd>'   - run a command on Android as root"
           echo "  adb logcat         - live log"
+          echo "  emu rotate|volup|voldown|power|back|home|recents|shot"
+          echo "                     - the buttons the side toolbar should give you"
           echo ""
           echo "  Keep this window focused to type; click the phone to touch it."
           echo ""
@@ -872,6 +1001,7 @@ jobs:
             echo "| **Root** | \`${ROOT_VIA:-unknown}\` |"
             echo "| **Magisk** | \`${MAGISK_BIN:-?}\` ${MAGISK_VERSION} |"
             echo "| **Keybox** | \`${KEYBOX_MODE}\` |"
+            echo "| **Play Store** | \`${PLAYSTORE:-0}\` (1 = installed and launched) |"
             echo ""
             echo "Left of the screen is the phone; the terminal beside it is a shell on the"
             echo "runner, with adb and \`asroot\` already on PATH. Keep the terminal focused to"
