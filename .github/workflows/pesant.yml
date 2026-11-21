@@ -690,12 +690,14 @@ jobs:
           export PATH="$ANDROID_SDK_ROOT/emulator:$ANDROID_SDK_ROOT/platform-tools:$PATH"
           ACCEL="$(cat /tmp/accel.arg 2>/dev/null || true)"
           WINDOWED=0
-          SCREEN=1920x1080
+          DESKTOP=0
+          TERMINAL=0
+          RES=1920x1080
 
-          pgrep -x Xvfb >/dev/null || { Xvfb :1 -screen 0 ${SCREEN}x24 >/tmp/xvfb.log 2>&1 & sleep 3; }
+          pgrep -x Xvfb >/dev/null || { Xvfb :1 -screen 0 ${RES}x24 >/tmp/xvfb.log 2>&1 & sleep 3; }
           export DISPLAY=:1
           xdpyinfo -display :1 >/dev/null 2>&1 || { echo "::error::Xvfb :1 did not start"; tail -20 /tmp/xvfb.log || true; exit 1; }
-          echo "Xvfb :1 is up at $SCREEN"
+          echo "Xvfb :1 is up at $RES"
 
           echo "--- starting the desktop ---"
           dbus-launch --sh-syntax > /tmp/dbus.env 2>/dev/null || true
@@ -705,11 +707,11 @@ jobs:
           pgrep -x xfce4-panel >/dev/null || { nohup xfce4-panel >/tmp/panel.log 2>&1 & sleep 3; }
           if pgrep -x xfwm4 >/dev/null; then
             echo "window manager: xfwm4 running"
-            echo "DESKTOP=1" >> "$GITHUB_ENV"
+            DESKTOP=1; echo "DESKTOP=1" >> "$GITHUB_ENV"
           else
             echo "::warning::xfwm4 did not start; windows will be unmanaged"
             tail -20 /tmp/xfce.log /tmp/xfwm.log 2>/dev/null || true
-            echo "DESKTOP=0" >> "$GITHUB_ENV"
+            DESKTOP=0; echo "DESKTOP=0" >> "$GITHUB_ENV"
           fi
 
           echo "--- bringing the emulator onto the desktop ---"
@@ -755,17 +757,16 @@ jobs:
             echo "--- fitting the phone to the left of the desktop, whole ---"
             xdotool windowmove "$EW" 0 0 2>/dev/null || true
             sleep 1
-            xdotool windowsize "$EW" 500 1060 2>/dev/null || true
+            xdotool windowsize "$EW" 540 1020 2>/dev/null || true
             xdotool windowmove "$EW" 0 0 2>/dev/null || true
             xdotool windowraise "$EW" 2>/dev/null || true
             sleep 2
-            eval "$(xdotool getwindowgeometry --shell "$EW" 2>/dev/null)" || true
-            echo "  geometry: ${WIDTH:-?}x${HEIGHT:-?} at ${X:-?},${Y:-?}"
+            geo=$(xdotool getwindowgeometry "$EW" 2>/dev/null | tr '\n' ' ' || true)
+            echo "  geometry: ${geo:-unknown}"
             echo "WINDOWED=1" >> "$GITHUB_ENV"
 
             echo "--- opening a shell on the desktop ---"
             cat > /tmp/desk-shell.sh <<'DESKSH'
-          #!/usr/bin/env bash
           clear
           echo "  Phantom device shell"
           echo "  --------------------"
@@ -780,9 +781,18 @@ jobs:
           exec bash -i
           DESKSH
             chmod +x /tmp/desk-shell.sh
-            xfce4-terminal --title="Phantom shell" --geometry=100x30+520+0 \
-              -x /tmp/desk-shell.sh >/dev/null 2>&1 &
-            echo "TERMINAL=1" >> "$GITHUB_ENV"
+            nohup xfce4-terminal --title="Phantom shell" --geometry=100x30+520+0 \
+              -x bash /tmp/desk-shell.sh >/tmp/terminal.log 2>&1 &
+            sleep 6
+            if pgrep -f "desk-shell.sh" >/dev/null || pgrep -x xfce4-terminal >/dev/null; then
+              echo "terminal opened"
+              TERMINAL=1
+            else
+              echo "::warning::xfce4-terminal did not open a shell window"
+              tail -20 /tmp/terminal.log || true
+              TERMINAL=0
+            fi
+            echo "TERMINAL=$TERMINAL" >> "$GITHUB_ENV"
           else
             echo "::warning::the emulator never opened a window"
             tail -40 /tmp/emulator-gui.log || true
@@ -802,7 +812,6 @@ jobs:
           if [ "$WINDOWED" = "0" ]; then
             echo "--- falling back to a view-only mirror of the device framebuffer ---"
             cat > /tmp/mirror.sh <<'MIRROR'
-          #!/usr/bin/env bash
           export DISPLAY=:1
           while true; do
             adb exec-out screenrecord --output-format=h264 --time-limit=170 - 2>/dev/null \
@@ -812,7 +821,7 @@ jobs:
           done
           MIRROR
             chmod +x /tmp/mirror.sh
-            nohup /tmp/mirror.sh >/tmp/mirror.log 2>&1 &
+            nohup bash /tmp/mirror.sh >/tmp/mirror.log 2>&1 &
             echo "view-only mirror started (no touch input through VNC)"
           fi
 
@@ -835,7 +844,7 @@ jobs:
           grep -iE "ncache|damage|depth" /tmp/sight.log | head -5 || true
 
           echo "--- what does the bridge actually show? ---"
-          if ffmpeg -y -loglevel error -f x11grab -video_size $SCREEN -i :1 -frames:v 1 /tmp/bridge.png 2>/tmp/grab.err; then
+          if ffmpeg -y -loglevel error -f x11grab -video_size $RES -i :1 -frames:v 1 /tmp/bridge.png 2>/tmp/grab.err; then
             ls -l /tmp/bridge.png
           else
             echo "::warning::screenshot failed"; cat /tmp/grab.err || true
@@ -857,7 +866,7 @@ jobs:
             echo "|---|---|"
             echo "| **Address** | \`${TS_IP}:5900\` |"
             echo "| **Password** | \`${VNC_PASS}\` |"
-            echo "| **Desktop** | XFCE ${SCREEN}, window manager \`${DESKTOP}\` |"
+            echo "| **Desktop** | XFCE ${RES}, window manager \`${DESKTOP}\` |"
             echo "| **Phone** | windowed=\`${WINDOWED}\`, shell=\`${TERMINAL:-0}\` |"
             echo "| **AVD** | \`${AVD_NAME}\` (API ${ANDROID_API}, ${IMAGE_TAG}) |"
             echo "| **Root** | \`${ROOT_VIA:-unknown}\` |"
@@ -875,7 +884,7 @@ jobs:
       - name: The record of the waking is carried out, whatever became of it
         if: always()
         run: |
-          DISPLAY=:1 ffmpeg -y -loglevel error -f x11grab -video_size 1280x2560 -i :1 -frames:v 1 /tmp/bridge.png 2>/dev/null || true
+          DISPLAY=:1 ffmpeg -y -loglevel error -f x11grab -video_size 1920x1080 -i :1 -frames:v 1 /tmp/bridge.png 2>/dev/null || true
           {
             echo "### Emulator log tail"
             echo '```'
