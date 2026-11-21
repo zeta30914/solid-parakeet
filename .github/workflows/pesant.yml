@@ -3,7 +3,7 @@ name: A Phantom Device Stirs Behind the Veil
 on: workflow_dispatch
 
 jobs:
-  emulator-vnc:
+  phantom:
     runs-on: ubuntu-latest
 
     env:
@@ -46,13 +46,13 @@ jobs:
           distribution: 'temurin'
 
       - name: Raise the scaffolding of the Android throne
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools emulator'
 
       - name: Carve the image from the mountain of API thirty-one
         run: |
           sdkmanager --install \
-            "emulator" \
-            "platform-tools" \
             "platforms;android-31" \
             "system-images;android-31;google_play;x86_64"
           yes | sdkmanager --licenses
@@ -70,7 +70,7 @@ jobs:
           VNC_PASS=$(openssl rand -base64 6 | tr -dc 'a-zA-Z0-9' | head -c 8)
           echo "VNC_PASS=$VNC_PASS" >> $GITHUB_ENV
           echo "========================================"
-          echo " VNC PASSWORD FOR THIS RUN: $VNC_PASS"
+          echo " PASSWORD FOR THIS RUN : $VNC_PASS"
           echo " Save this — it will not appear again"
           echo "========================================"
 
@@ -131,14 +131,14 @@ jobs:
             -gpu swiftshader_indirect \
             -no-snapshot \
             -no-audio \
-            -qemu -enable-kvm > emulator.log 2>&1 &
+            -qemu -enable-kvm > boot.log 2>&1 &
 
           adb wait-for-device
 
           until adb shell getprop sys.boot_completed 2>/dev/null | grep -m 1 '1'; do
             sleep 5
           done
-          echo "Emulator booted!"
+          echo "The device has stirred and opened its eye."
 
       - name: Plant the Magisk seed within the woken find
         run: |
@@ -158,43 +158,28 @@ jobs:
           until adb shell getprop sys.boot_completed 2>/dev/null | grep -m 1 '1'; do
             sleep 5
           done
-          echo "Rebooted after AlwaysStrong!"
+          echo "The first seal holds."
 
       - name: Ignite the keybox action before the gates grow cold
         run: |
-          # Trigger action.sh if AlwaysStrong exposes it (standard Magisk module feature)
           adb shell su -c "sh /data/adb/modules/AlwaysStrong/action.sh" || true
           sleep 10
 
       - name: Carve Zygisk and DenyList into the Magisk stone
         run: |
-          # Enable Zygisk
           adb shell su -c "magisk --sqlite \"UPDATE settings SET value=1 WHERE key='zygisk'\""
-
-          # Enable Enforce DenyList
           adb shell su -c "magisk --sqlite \"UPDATE settings SET value=1 WHERE key='denylist'\""
-
-          # Verify both wrote correctly
           adb shell su -c "magisk --sqlite \"SELECT key, value FROM settings WHERE key IN ('zygisk','denylist')\""
 
       - name: Bind the GMS names into the DenyList's keep
         run: |
-          # Google Play Services — main process
           adb shell su -c "magisk --denylist add com.google.android.gms"
-
-          # Google Play Services — DroidGuard process (most critical)
           adb shell su -c "magisk --denylist add com.google.android.gms.unstable"
-
-          # Google Play Services — persistent process
           adb shell su -c "magisk --denylist add com.google.android.gms.persistent"
-
-          # Google Play Store
           adb shell su -c "magisk --denylist add com.android.vending"
-
-          # Verify DenyList entries
           adb shell su -c "magisk --denylist ls"
 
-      # ── LAYER 2 ── Shamiko (root hiding — must come before identity spoof)
+      # ── LAYER 2 ── Shamiko (root hiding — before identity spoof)
       - name: Veil the root in Shamiko's ever-darkened sleep
         run: |
           adb push Shamiko.zip /sdcard/Shamiko.zip
@@ -207,7 +192,7 @@ jobs:
           until adb shell getprop sys.boot_completed 2>/dev/null | grep -m 1 '1'; do
             sleep 5
           done
-          echo "Rebooted after Shamiko!"
+          echo "The shadow has fallen."
 
       # ── LAYER 3 ── DeviceSpoofLab (full Pixel identity)
       - name: Then dress the ghost in Pixel's name and all its guise
@@ -222,7 +207,7 @@ jobs:
           until adb shell getprop sys.boot_completed 2>/dev/null | grep -m 1 '1'; do
             sleep 5
           done
-          echo "Rebooted after DeviceSpoofLab!"
+          echo "The Pixel name breathes."
 
       # ── LAYER 4 ── easySpoof (IMEI, MEID, IMSI, ICCID — always last)
       - name: Last cloak the IMEI in a face that none can place
@@ -237,37 +222,31 @@ jobs:
           until adb shell getprop sys.boot_completed 2>/dev/null | grep -m 1 '1'; do
             sleep 5
           done
-          echo "Rebooted after easySpoof — all four layers active!"
+          echo "All four layers breathe as one."
 
       - name: Verify all layers breathe beneath the final sun
         run: |
           echo "========================================"
-          echo "=== Root Check ==="
+          echo "=== Root ==="
           adb shell su -c "whoami"
-
-          echo "=== Zygisk Status ==="
+          echo "=== Zygisk ==="
           adb shell su -c "magisk --sqlite \"SELECT key, value FROM settings WHERE key='zygisk'\""
-
-          echo "=== DenyList Status ==="
+          echo "=== DenyList ==="
           adb shell su -c "magisk --sqlite \"SELECT key, value FROM settings WHERE key='denylist'\""
-
           echo "=== DenyList Entries ==="
           adb shell su -c "magisk --denylist ls"
-
           echo "=== Active Modules ==="
           adb shell su -c "magisk --list"
-
-          echo "=== Pixel Identity ==="
+          echo "=== Identity ==="
           adb shell getprop ro.product.model
           adb shell getprop ro.product.manufacturer
           adb shell getprop ro.product.name
           adb shell getprop ro.product.brand
-
-          echo "=== Play Integrity Log ==="
+          echo "=== Integrity Log ==="
           adb shell su -c "logcat -d | grep -i 'PIF\|integrity\|keybox'" || true
           echo "========================================"
 
-      - name: Open the eye of VNC upon the phantom pane
+      - name: Open the eye of sight upon the phantom pane
         run: |
           x11vnc \
             -display :1 \
@@ -276,7 +255,7 @@ jobs:
             -forever \
             -shared \
             -bg \
-            -o vnc.log
+            -o sight.log
           sleep 2
 
       - name: Extend the hand of Tailscale through the dark domain
@@ -293,16 +272,16 @@ jobs:
           echo " Image     : google_play"
           echo " Root      : Magisk ${{ env.MAGISK_VERSION }}"
           echo " Layer 1   : AlwaysStrong (TEE + STRONG integrity)"
-          echo " Layer 2   : Shamiko (root hidden from GMS)"
+          echo " Layer 2   : Shamiko (root concealed from GMS)"
           echo " Layer 3   : DeviceSpoofLab (full Pixel identity)"
           echo " Layer 4   : easySpoof (IMEI, MEID, IMSI, ICCID)"
           echo " Zygisk    : enabled"
           echo " DenyList  : enforced"
-          echo " VNC       : $TAILSCALE_IP:5900"
+          echo " Address   : $TAILSCALE_IP:5900"
           echo " Password  : ${{ env.VNC_PASS }}"
           echo "========================================"
-          echo " ONE THING LEFT: open Play Store via"
-          echo " VNC and sign into your Google account"
+          echo " Connect via Tailscale then open your"
+          echo " viewing client and sign into the store"
           echo "========================================"
 
       - name: Hold the vigil till the final hour reclaims the night
