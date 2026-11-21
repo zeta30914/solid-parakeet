@@ -91,6 +91,24 @@ jobs:
           distribution: temurin
           java-version: '17'
 
+      - name: The ground is cleared before the harvest
+        run: |
+          set -euo pipefail
+          echo "--- disk before ---"
+          df -h / /home 2>/dev/null || true
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android/sdk/ndk \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/local/lib/node_modules \
+            /opt/hostedtoolcache/go /opt/hostedtoolcache/PyPy /opt/hostedtoolcache/node 2>/dev/null || true
+          sudo apt-get clean
+          sudo rm -rf /var/lib/apt/lists/* 2>/dev/null || true
+          echo "--- disk after cleanup ---"
+          df -h / /home 2>/dev/null || true
+          avail=$(df -m /home | awk 'NR==2{print $4}')
+          echo "available on /home: ${avail} MB"
+          if [ "${avail:-0}" -lt 14000 ]; then
+            echo "::warning::less than 14 GB free on /home - the emulator needs ~12.3 GB for userdata"
+          fi
+
       - name: The earth is tilled and salted for the work ahead
         run: |
           sudo apt-get update -qq
@@ -291,7 +309,7 @@ jobs:
           emulator -version 2>&1 | head -3 || true
           adb version || true
 
-          BA="-no-audio -no-boot-anim -no-window -gpu swiftshader_indirect -no-snapshot -wipe-data"
+          BA="-no-audio -no-boot-anim -no-window -no-metrics -gpu swiftshader_indirect -no-snapshot -wipe-data -partition-size 4096"
           launch() {
             echo "launching: emulator -avd $AVD_NAME $BA $1"
             nohup emulator -avd "$AVD_NAME" $BA $1 > /tmp/emulator.log 2>&1 &
@@ -371,7 +389,7 @@ jobs:
             --no-install \
             --yes \
             --timeout "$BOOT_TIMEOUT" \
-            --emulator-args "-no-audio -no-boot-anim -no-window -gpu swiftshader_indirect -no-snapshot -wipe-data $ACCEL" \
+            --emulator-args "-no-audio -no-boot-anim -no-window -no-metrics -gpu swiftshader_indirect -no-snapshot -wipe-data -partition-size 4096 $ACCEL" \
             || {
               echo "::error::avdroot root failed"
               echo "--- /tmp/emulator.log ---"; tail -80 /tmp/emulator.log || true
