@@ -128,7 +128,13 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
-            qemu-system-x86 cpu-checker x11vnc xvfb file curl wget jq unzip openssl
+            qemu-system-x86 cpu-checker x11vnc xvfb x11-utils xdotool ffmpeg \
+            file curl wget jq unzip openssl \
+            libpulse0 libx11-6 libxcb1 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 \
+            libxcb-randr0 libxcb-render-util0 libxcb-shape0 libxcb-xfixes0 \
+            libxcb-xinerama0 libxcb-xkb1 libxkbcommon0 libxkbcommon-x11-0 \
+            libgl1 libglu1-mesa libegl1 libnss3 libxcursor1 libxcomposite1 \
+            libxdamage1 libxrandr2 libxtst6 libxi6
           sudo adduser "$USER" kvm || true
           sudo chmod 666 /dev/kvm 2>/dev/null || true
           sudo kvm-ok || echo "::warning::KVM not available - the emulator will be very slow"
@@ -679,20 +685,98 @@ jobs:
       - name: A bridge is built where shadow meets the morning light
         run: |
           set -euo pipefail
+          export PATH="$ANDROID_SDK_ROOT/emulator:$ANDROID_SDK_ROOT/platform-tools:$PATH"
+          ACCEL="$(cat /tmp/accel.arg 2>/dev/null || true)"
+          WINDOWED=0
+
+          pgrep -x Xvfb >/dev/null || { Xvfb :1 -screen 0 1080x1920x24 >/tmp/xvfb.log 2>&1 & sleep 3; }
+          export DISPLAY=:1
+          xdpyinfo -display :1 >/dev/null 2>&1 || { echo "::error::Xvfb :1 did not start"; tail -20 /tmp/xvfb.log || true; exit 1; }
+          echo "Xvfb :1 is up"
+
+          echo "--- bringing the emulator onto the visible display ---"
+          adb emu kill >/dev/null 2>&1 || true
+          pkill -f "emulator -avd $AVD_NAME" 2>/dev/null || true
+          sleep 8
+          adb kill-server >/dev/null 2>&1 || true
+          adb start-server >/dev/null 2>&1 || true
+
+          nohup emulator -avd "$AVD_NAME" \
+            -no-audio -no-boot-anim -no-metrics -gpu swiftshader_indirect \
+            -no-snapshot -partition-size 4096 $ACCEL \
+            > /tmp/emulator-gui.log 2>&1 &
+          echo $! > /tmp/emulator-gui.pid
+          sleep 15
+
+          WID=""
+          for _ in $(seq 1 40); do
+            WID=$(xdotool search --onlyvisible --name ".*" 2>/dev/null | head -1 || true)
+            [ -n "$WID" ] && break
+            kill -0 "$(cat /tmp/emulator-gui.pid)" 2>/dev/null || break
+            sleep 3
+          done
+
+          if [ -n "$WID" ]; then
+            echo "emulator windows on :1:"
+            xdotool search --onlyvisible --name ".*" 2>/dev/null | while read -r w; do
+              echo "  $w  $(xdotool getwindowname "$w" 2>/dev/null)"
+            done || true
+            WINDOWED=1; echo "WINDOWED=1" >> "$GITHUB_ENV"
+          else
+            echo "::warning::the emulator never opened a window on Xvfb"
+            tail -40 /tmp/emulator-gui.log || true
+            WINDOWED=0; echo "WINDOWED=0" >> "$GITHUB_ENV"
+          fi
+
+          echo "--- waiting for Android to finish booting ---"
+          adb wait-for-device || true
+          for _ in $(seq 1 60); do
+            [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ] && break
+            sleep 5
+          done
+          adb shell getprop sys.boot_completed | tr -d '\r'
+          adb devices -l
+
+          if [ "$WINDOWED" = "0" ]; then
+            echo "--- falling back to a view-only mirror of the device framebuffer ---"
+            cat > /tmp/mirror.sh <<'MIRROR'
+          #!/usr/bin/env bash
+          export DISPLAY=:1
+          while true; do
+            adb exec-out screenrecord --output-format=h264 --time-limit=170 - 2>/dev/null \
+              | ffplay -loglevel error -window_title "Android" -f h264 -i - \
+                  -x 540 -y 960 -framerate 30 -autoexit >/dev/null 2>&1 || true
+            sleep 2
+          done
+          MIRROR
+            chmod +x /tmp/mirror.sh
+            nohup /tmp/mirror.sh >/tmp/mirror.log 2>&1 &
+            echo "view-only mirror started (no touch input through VNC)"
+          fi
+
           VNC_PASS="${VNC_PASSWORD:-}"
           if [ -z "$VNC_PASS" ]; then
             VNC_PASS=$(openssl rand -base64 12 | tr -dc 'a-zA-Z0-9' | head -c 8)
-            echo "::warning::vnc_password input was empty - generated one; it is in the summary, which only appears when the job ends"
+            echo "::warning::vnc_password was empty - generated one"
           fi
           printf '%s\n' "$VNC_PASS" > /tmp/vncpass.txt
           chmod 600 /tmp/vncpass.txt
           echo "::add-mask::$VNC_PASS"
 
-          pgrep -x Xvfb >/dev/null || { Xvfb :1 -screen 0 1080x1920x24 & sleep 2; }
-          DISPLAY=:1 x11vnc -display :1 -passwdfile /tmp/vncpass.txt \
+          x11vnc -display :1 -passwdfile /tmp/vncpass.txt \
             -rfbport 5900 -forever -shared -bg -o /tmp/sight.log
+          sleep 3
+          [ -f /tmp/sight.log ] && tail -5 /tmp/sight.log || true
 
           TS_IP=$(tailscale ip -4 | head -1)
+          echo "--- is the bridge listening? ---"
+          ss -ltn 2>/dev/null | grep 5900 || echo "::warning::no listener on 5900"
+          if timeout 5 bash -c 'exec 3<>/dev/tcp/127.0.0.1/5900' 2>/dev/null; then
+            echo "127.0.0.1:5900 accepts connections (RFB is up)"
+          else
+            echo "::error::nothing answers on 127.0.0.1:5900"; tail -20 /tmp/sight.log 2>/dev/null || true; exit 1
+          fi
+
           {
             echo "### The pathway is open"
             echo ""
@@ -701,24 +785,13 @@ jobs:
             echo "| **Address** | \`${TS_IP}:5900\` |"
             echo "| **Password** | \`${VNC_PASS}\` |"
             echo "| **AVD** | \`${AVD_NAME}\` (API ${ANDROID_API}, ${IMAGE_TAG}) |"
-            echo "| **Magisk** | \`${MAGISK_VERSION}\` |"
+            echo "| **Mirror** | windowed=$WINDOWED (1 = full touch and keyboard) |"
+            echo "| **Root** | \`${ROOT_VIA:-unknown}\` |"
+            echo "| **Magisk** | \`${MAGISK_BIN:-?}\` ${MAGISK_VERSION} |"
             echo "| **Keybox** | \`${KEYBOX_MODE}\` |"
-            echo "| **Root** | \`policy-granted=${ROOT_AVAILABLE_BY_POLICY:-?}\` \`su-works=${SU_WORKS:-?}\` |"
-            echo ""
-            echo "Sign into the Play Store when the display appears."
           } >> "$GITHUB_STEP_SUMMARY"
-          sleep 2
-          echo "--- is the bridge listening? ---"
-          ss -ltnp 2>/dev/null | grep -E ':5900' || netstat -ltn 2>/dev/null | grep 5900 || echo "::warning::no listener on 5900"
-          if timeout 5 bash -c 'exec 3<>/dev/tcp/127.0.0.1/5900' 2>/dev/null; then
-            echo "127.0.0.1:5900 accepts connections (RFB is up)"
-          else
-            echo "::error::nothing answers on 127.0.0.1:5900 - check /tmp/sight.log"
-            tail -20 /tmp/sight.log 2>/dev/null || true
-            exit 1
-          fi
+
           echo "Listening on ${TS_IP}:5900  (password: the vnc_password input)"
-          sudo tailscale status | head -5 || true
           sleep 21600
 
       - name: The record of the waking is carried out, whatever became of it
