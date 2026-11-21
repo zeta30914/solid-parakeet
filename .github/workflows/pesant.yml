@@ -556,70 +556,73 @@ jobs:
           set -euo pipefail
           export PATH="$ANDROID_SDK_ROOT/emulator:$ANDROID_SDK_ROOT/platform-tools:$PATH"
           echo "PLAYSTORE=0" >> "$GITHUB_ENV"
+          mkdir -p /tmp/psx
 
           PSI="system-images;android-${ANDROID_API};google_apis_playstore;x86_64"
-          PSDIR="$ANDROID_SDK_ROOT/${PSI//;//}"
-          echo "--- fetching the playstore image only for the files it carries ---"
           set +e
           yes | sdkmanager --licenses >/dev/null 2>&1
           sdkmanager --install "$PSI" >/tmp/ps-sdk.log 2>&1
-          echo "sdkmanager rc=$?"
           set -e
-          ls "$PSDIR" 2>/dev/null | head -20 || { echo "::error::the playstore image did not download"; tail -20 /tmp/ps-sdk.log; exit 1; }
+          [ -d "$ANDROID_SDK_ROOT/${PSI//;//}" ] || { echo "::error::playstore image did not download"; tail -20 /tmp/ps-sdk.log; exit 1; }
+          echo "playstore image present"
 
-          IMG=""
-          for cand in system.img system-qemu.img; do
-            [ -f "$PSDIR/$cand" ] && { IMG="$PSDIR/$cand"; break; }
-          done
-          [ -n "$IMG" ] || { echo "::error::no system image inside $PSDIR"; ls -la "$PSDIR"; exit 1; }
-          echo "image: $IMG ($(du -h "$IMG" | cut -f1))"
-
-          RAW=/tmp/ps.raw
-          rm -f "$RAW"
-          if simg2img "$IMG" "$RAW" 2>/dev/null; then echo "sparse image converted to raw"; else cp "$IMG" "$RAW"; echo "image copied as-is"; fi
-
-          mkdir -p /tmp/psx
-          FOUND=0
-          sudo mkdir -p /mnt/ps
-          if sudo mount -o ro,loop "$RAW" /mnt/ps 2>/dev/null; then
-            echo "mounted the system image read-only"
-            PK=$(sudo find /mnt/ps -name 'Phonesky.apk' 2>/dev/null | head -1)
-            if [ -n "$PK" ]; then
-              sudo cp "$PK" /tmp/psx/Phonesky.apk
-              echo "extracted $PK"
-              for x in $(sudo find /mnt/ps -name 'privapp-permissions-google*.xml' 2>/dev/null | head -5); do
-                sudo cp "$x" /tmp/psx/ || true
-                echo "extracted $(basename "$x")"
-              done
-              FOUND=1
-            fi
-            sudo umount /mnt/ps || true
-          fi
-          if [ "$FOUND" = "0" ]; then
-            echo "mount did not work; falling back to debugfs"
-            for base in /priv-app/Phonesky /system/priv-app/Phonesky; do
-              if debugfs -R "rdump $base /tmp/psx" "$RAW" >/dev/null 2>&1 && [ -s /tmp/psx/Phonesky.apk ]; then
-                echo "extracted $base via debugfs"; FOUND=1; break
+          echo "--- strategy 1: boot it once and take the apk out over adb ---"
+          PORT=5560
+          avdmanager delete avd -n StallTemp >/dev/null 2>&1 || true
+          echo "no" | avdmanager create avd -n StallTemp --package "$PSI" --device "$DEVICE_ID" --force >/tmp/stall-create.log 2>&1 || true
+          if [ -f "$HOME/.android/avd/StallTemp.ini" ]; then
+            nohup emulator -avd StallTemp -port $PORT -no-window -no-audio -no-boot-anim \
+              -no-snapshot -gpu swiftshader_indirect -no-metrics >/tmp/stall.log 2>&1 &
+            echo $! > /tmp/stall.pid
+            for _ in $(seq 1 90); do
+              [ "$(adb -s emulator-$PORT shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ] && break
+              sleep 5
+            done
+            echo "stall boot_completed=$(adb -s emulator-$PORT shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')"
+            for base in /system/priv-app/Phonesky/Phonesky.apk /system/app/Phonesky/Phonesky.apk \
+                        /product/priv-app/Phonesky/Phonesky.apk; do
+              if adb -s emulator-$PORT shell "test -f $base && echo yes" 2>/dev/null | tr -d '\r' | grep -qx yes; then
+                echo "found $base"
+                adb -s emulator-$PORT pull "$base" /tmp/psx/Phonesky.apk >/dev/null 2>&1 && break
               fi
             done
-            debugfs -R "rdump /etc/permissions /tmp/psx" "$RAW" >/dev/null 2>&1 || true
+            for x in $(adb -s emulator-$PORT shell "ls /system/etc/permissions/ 2>/dev/null" | tr -d '\r' | grep -i privapp | head -6); do
+              adb -s emulator-$PORT pull "/system/etc/permissions/$x" /tmp/psx/ >/dev/null 2>&1 && echo "pulled $x" || true
+            done
+            adb -s emulator-$PORT emu kill >/dev/null 2>&1 || true
+            kill "$(cat /tmp/stall.pid)" 2>/dev/null || true
+            sleep 5
+          else
+            echo "::warning::could not create the temporary AVD"; tail -5 /tmp/stall-create.log || true
           fi
-          [ "$FOUND" = "1" ] && [ -s /tmp/psx/Phonesky.apk ] || {
-            echo "::error::could not read Phonesky.apk out of the playstore image"
-            ls -la /tmp/psx || true
-            exit 1
-          }
-          unzip -l /tmp/psx/Phonesky.apk | tail -3
-          echo "Phonesky.apk: $(wc -c < /tmp/psx/Phonesky.apk) bytes"
 
-          echo "--- making /system writable ---"
+          if [ ! -s /tmp/psx/Phonesky.apk ]; then
+            echo "--- strategy 2: read it straight out of the image ---"
+            PSDIR="$ANDROID_SDK_ROOT/${PSI//;//}"
+            IMG="$PSDIR/system.img"
+            file "$IMG" || true
+            RAW=/tmp/ps.raw; rm -f $RAW
+            if simg2img "$IMG" "$RAW" 2>/tmp/simg.err; then echo "converted sparse image"; else
+              echo "simg2img: $(cat /tmp/simg.err | head -2)"; cp "$IMG" "$RAW"; fi
+            if sudo mount -o ro,loop -t ext4 "$RAW" /mnt/ps 2>/tmp/mnt.err; then
+              echo "mounted"; sudo find /mnt/ps -name 'Phonesky.apk' -exec cp {} /tmp/psx/Phonesky.apk \; ; sudo umount /mnt/ps || true
+            else
+              echo "mount: $(head -2 /tmp/mnt.err)"
+              debugfs -R "ls -l /priv-app" "$RAW" 2>&1 | head -10 || true
+              debugfs -R "rdump /priv-app/Phonesky /tmp/psx" "$RAW" 2>&1 | head -3 || true
+            fi
+          fi
+
+          [ -s /tmp/psx/Phonesky.apk ] || { echo "::error::could not obtain Phonesky.apk by either route"; ls -la /tmp/psx; exit 1; }
+          echo "Phonesky.apk: $(wc -c < /tmp/psx/Phonesky.apk) bytes"
+          unzip -l /tmp/psx/Phonesky.apk | tail -3
+
+          echo "--- making /system writable on the rootable image ---"
           adb root >/dev/null 2>&1 || true
           sleep 3
           adb wait-for-device || true
           adb remount || { echo "::error::adb remount failed - the emulator needs -writable-system"; exit 1; }
-          ./asroot "mount | grep ' /system '" || true
 
-          echo "--- installing it as a privileged app ---"
           ./asroot "mkdir -p /system/priv-app/Phonesky"
           adb push /tmp/psx/Phonesky.apk /system/priv-app/Phonesky/Phonesky.apk
           ./asroot "chown 0:0 /system/priv-app/Phonesky/Phonesky.apk; chmod 644 /system/priv-app/Phonesky/Phonesky.apk; restorecon -R /system/priv-app/Phonesky"
@@ -628,7 +631,7 @@ jobs:
             [ -f "$x" ] || continue
             name=$(basename "$x")
             if ./asroot "test -f /system/etc/permissions/$name && echo yes" | tr -d '\r' | grep -qx yes; then
-              echo "$name already on the device - keeping it"
+              echo "$name already present"
             else
               adb push "$x" "/system/etc/permissions/$name"
               ./asroot "chown 0:0 /system/etc/permissions/$name; chmod 644 /system/etc/permissions/$name; restorecon /system/etc/permissions/$name"
@@ -644,22 +647,25 @@ jobs:
             [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ] && break
             sleep 5
           done
-          adb shell getprop sys.boot_completed | tr -d '\r'
 
-          echo "--- did it register? ---"
           if adb shell pm list packages 2>/dev/null | tr -d '\r' | grep -qx 'package:com.android.vending'; then
-            echo "Play Store is installed: com.android.vending"
+            echo "Play Store installed: com.android.vending"
             adb shell dumpsys package com.android.vending | grep -m2 -E 'versionName|codePath' || true
             adb shell am start -n com.android.vending/.AssetBrowserActivity >/dev/null 2>&1 \
               || adb shell monkey -p com.android.vending -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1 || true
             echo "PLAYSTORE=1" >> "$GITHUB_ENV"
           else
-            echo "::warning::com.android.vending is not registered - the store did not install"
+            echo "::warning::com.android.vending did not register"
             adb shell "ls -l /system/priv-app/Phonesky" || true
-            adb shell "logcat -d -b main | grep -i -m10 -E 'vending|PhoneSky|privapp'" || true
-            echo "::warning::everything else continues; the session is still usable without the store"
+            adb shell "logcat -d | grep -i -m10 -E 'vending|privapp|PackageManager.*Phonesky'" || true
             echo "PLAYSTORE=0" >> "$GITHUB_ENV"
           fi
+
+          echo "--- freeing the space the second image used ---"
+          sdkmanager --uninstall "$PSI" >/dev/null 2>&1 || true
+          avdmanager delete avd -n StallTemp >/dev/null 2>&1 || true
+          rm -f /tmp/ps.raw
+          df -h /home | tail -1
 
       - name: The hidden switches are found, and the eye is opened
         run: |
