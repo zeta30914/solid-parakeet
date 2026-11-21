@@ -497,12 +497,16 @@ jobs:
           IFS='|' read -r mode subin < <(cat /tmp/rootmode 2>/dev/null || echo 'none|')
           case "$mode" in
             adbroot)
-              if [ "$(adb shell id -u 2>/dev/null | tr -d '\r')" != "0" ]; then
-                adb root >/dev/null 2>&1 || true
-                sleep 3
-                adb wait-for-device || true
-              fi
-              exec adb shell "$1"
+              for _ in $(seq 1 20); do
+                if [ "$(timeout 20 adb shell id -u 2>/dev/null | tr -d '\r')" = "0" ]; then
+                  exec adb shell "$1"
+                fi
+                timeout 30 adb root >/dev/null 2>&1 || true
+                timeout 60 adb wait-for-device >/dev/null 2>&1 || true
+                sleep 2
+              done
+              echo "could not obtain a root shell after 20 attempts (mode=adbroot)" >&2
+              exit 1
               ;;
             su-path)       exec adb shell "$subin -c '$1'" ;;
             magisk-applet) exec adb shell "$subin -c '$1'" ;;
@@ -591,6 +595,15 @@ jobs:
           adb wait-for-device
           until [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; do sleep 5; done
           sleep 15
+
+          echo "--- root after the module reboot ---"
+          adb root || true
+          adb wait-for-device
+          for _ in $(seq 1 20); do
+            [ "$(adb shell id -u 2>/dev/null | tr -d '\r')" = "0" ] && break
+            sleep 3
+          done
+          adb shell id -u
 
           echo "--- module state ---"
           ./asroot "ls /data/adb/modules/"
