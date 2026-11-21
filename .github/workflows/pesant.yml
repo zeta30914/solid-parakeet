@@ -103,11 +103,20 @@ jobs:
 
       - name: The glass is cast, and the false idols are swept away
         run: |
-          sdkmanager --install "$SYSIMG" "platforms;android-$ANDROID_API" >/dev/null
+          sdkmanager --install "$SYSIMG" "platforms;android-$ANDROID_API"
 
           IMGDIR="$ANDROID_SDK_ROOT/${SYSIMG//;//}"
           echo "Image dir: $IMGDIR"
           ls "$IMGDIR" | head -20
+
+          if [ ! -x "$ANDROID_SDK_ROOT/emulator/emulator" ]; then
+            echo "emulator binary missing - avdmanager refuses to create an AVD without it"
+            sdkmanager --install emulator
+          fi
+          [ -x "$ANDROID_SDK_ROOT/emulator/emulator" ] || { echo "::error::emulator package did not install"; exit 1; }
+          echo "$ANDROID_SDK_ROOT/emulator" >> "$GITHUB_PATH"
+          echo "$ANDROID_SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
+          export PATH="$ANDROID_SDK_ROOT/emulator:$ANDROID_SDK_ROOT/platform-tools:$PATH"
 
           devices_xml_ok() {
             [ -s "$1" ] || return 1
@@ -116,14 +125,15 @@ jobs:
 
           if [ -f "$IMGDIR/devices.xml" ]; then
             if devices_xml_ok "$IMGDIR/devices.xml"; then
-              echo "devices.xml is present and valid — keeping it."
+              echo "devices.xml is present and valid - keeping it."
             else
               echo "Removing unusable devices.xml (empty, malformed, or no <d:device>/<d:name>)."
               rm -f "$IMGDIR/devices.xml"
             fi
-          else
-            echo "No devices.xml shipped with this image — nothing to do."
           fi
+          echo "NOTE: cmdline-tools 19+ prints 'Could not load devices from .../devices.xml'"
+          echo "even when that file does not exist. It is cosmetic - avdmanager still creates"
+          echo "the AVD. Do not chase it; verify by AVD existence below instead."
 
           avdmanager delete avd -n "$AVD_NAME" >/dev/null 2>&1 || true
           rm -rf "$HOME/.android/avd/${AVD_NAME}.avd" "$HOME/.android/avd/${AVD_NAME}.ini"
@@ -135,8 +145,13 @@ jobs:
             --force
           echo "Form sculpted and ready."
 
-          emulator -list-avds | grep -qx "$AVD_NAME" \
-            || { echo "::error::AVD $AVD_NAME was not created"; exit 1; }
+          if [ ! -f "$HOME/.android/avd/${AVD_NAME}.ini" ]; then
+            echo "::error::AVD $AVD_NAME was not created"
+            avdmanager list avd || true
+            exit 1
+          fi
+          echo "AVD confirmed: $HOME/.android/avd/${AVD_NAME}.ini"
+          command -v emulator && emulator -list-avds || true
 
       - name: A borrowed face is stitched from the outer dark
         if: inputs.identity_layer == 'easyspoof'
