@@ -1,12 +1,11 @@
 name: A Phantom Device Stirs Behind the Veil
 
-
 on:
   workflow_dispatch:
     inputs:
       api_level:
         description: 'Android API level for the AVD'
-        default: '31'
+        default: '34'
         type: choice
         options: ['31', '33', '34', '35', '36']
       magisk_version:
@@ -27,11 +26,11 @@ on:
         type: string
       keybox_mode:
         description: 'Keybox source for AlwaysStrong'
-        default: 'custom'
+        default: 'auto'
         type: choice
         options:
-          - 'custom'
           - 'auto'
+          - 'custom'
       keybox_base_url:
         description: 'Mirror used when keybox_mode is auto'
         default: 'https://evoker.qzz.io'
@@ -39,6 +38,10 @@ on:
       keybox_file:
         description: 'Repo path read when keybox_mode is custom (secret wins if set)'
         default: 'keybox.xml'
+        type: string
+      boot_timeout:
+        description: 'How long avdroot waits for the emulator to boot'
+        default: '20m'
         type: string
 
 concurrency:
@@ -66,6 +69,7 @@ jobs:
       CUSTOM_KEYBOX_B64: ${{ secrets.CUSTOM_KEYBOX_B64 }}
       KEYBOX_FILE: ${{ inputs.keybox_file }}
       REPO_PRIVATE: ${{ github.event.repository.private }}
+      BOOT_TIMEOUT: ${{ inputs.boot_timeout }}
 
     steps:
       - name: The loom is set, the ancient gears begin to turn
@@ -94,7 +98,7 @@ jobs:
             qemu-system-x86 cpu-checker x11vnc xvfb file curl wget jq unzip openssl
           sudo adduser "$USER" kvm || true
           sudo chmod 666 /dev/kvm 2>/dev/null || true
-          sudo kvm-ok || echo "::warning::KVM not available — emulator will fall back to software (very slow)"
+          sudo kvm-ok || echo "::warning::KVM not available - the emulator will be very slow"
 
       - name: The library of ancient thoughts is opened wide
         uses: android-actions/setup-android@v4
@@ -267,13 +271,76 @@ jobs:
           ./avdroot --help >/dev/null || fail "avdroot binary will not run on this runner"
           echo "All relics confirmed solid."
 
+      - name: The vessel is woken first, and its breath is proven
+        run: |
+          set -euo pipefail
+          if [ -w /dev/kvm ]; then
+            ACCEL="-accel on"; PRIMARY=900; FALLBACK=1800
+            echo "KVM usable - booting with hardware acceleration"
+          else
+            ACCEL=""; PRIMARY=900; FALLBACK=3600
+            echo "::warning::/dev/kvm not writable - the emulator picks software accel itself"
+          fi
+          free -m
+
+          export PATH="$ANDROID_SDK_ROOT/emulator:$ANDROID_SDK_ROOT/platform-tools:$PATH"
+          BA="-no-audio -no-boot-anim -no-window -gpu swiftshader_indirect -no-snapshot -wipe-data"
+          launch() {
+            echo "launching: emulator -avd $AVD_NAME $BA $1"
+            nohup emulator -avd "$AVD_NAME" $BA $1 > /tmp/emulator.log 2>&1 &
+            echo $! > /tmp/emulator.pid
+          }
+          stop_emu() { [ -f /tmp/emulator.pid ] && kill "$(cat /tmp/emulator.pid)" 2>/dev/null || true; adb kill-server || true; sleep 3; }
+          wait_boot() {
+            local limit=$(( $(date +%s) + $1 ))
+            adb wait-for-device
+            while [ "$(date +%s)" -lt "$limit" ]; do
+              if [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; then return 0; fi
+              sleep 5
+            done
+            return 1
+          }
+
+          launch "$ACCEL"
+          if ! wait_boot "$PRIMARY"; then
+            echo "::warning::no boot in $PRIMARY s; retrying with -accel off"
+            tail -60 /tmp/emulator.log || true
+            stop_emu
+            adb start-server >/dev/null 2>&1 || true
+            launch "-accel off"
+            if ! wait_boot "$FALLBACK"; then
+              echo "::error::emulator never booted"
+              tail -80 /tmp/emulator.log || true
+              exit 1
+            fi
+            ACCEL="-accel off"
+          fi
+          echo "boot_completed=1  accel=[${ACCEL:-default}]"
+          echo "$ACCEL" > /tmp/accel.arg
+          adb shell getprop ro.build.version.sdk
+          adb shell getprop ro.product.cpu.abi
+          adb devices -l
+
       - name: The first great seal is broken, binding root to core
         run: |
+          set -euo pipefail
+          export PATH="$ANDROID_SDK_ROOT/emulator:$ANDROID_SDK_ROOT/platform-tools:$PATH"
+          ACCEL="$(cat /tmp/accel.arg 2>/dev/null || true)"
+          echo "reusing accel setting from the boot step: [${ACCEL:-default}]"
+          adb devices -l
           ./avdroot root "$AVD_NAME" \
             --magisk "$PWD/Magisk.apk" \
             --no-install \
             --yes \
-            --emulator-args "-no-audio -no-boot-anim -no-window -gpu swiftshader_indirect"
+            --timeout "$BOOT_TIMEOUT" \
+            --emulator-args "-no-audio -no-boot-anim -no-window -gpu swiftshader_indirect -no-snapshot -wipe-data $ACCEL" \
+            || {
+              echo "::error::avdroot root failed"
+              echo "--- /tmp/emulator.log ---"; tail -80 /tmp/emulator.log || true
+              echo "--- adb devices ---"; adb devices -l || true
+              ./avdroot status "$AVD_NAME" || true
+              exit 1
+            }
           ./avdroot verify "$AVD_NAME"
           adb shell su -c id
 
@@ -281,14 +348,11 @@ jobs:
         run: |
           set -euo pipefail
           adb shell su -c "magisk --sqlite \"INSERT OR REPLACE INTO settings (key,value) VALUES('zygisk',1)\""
-
           adb shell su -c "magisk --denylist disable" || true
-
           adb shell su -c "magisk --denylist add com.google.android.gms"
           adb shell su -c "magisk --denylist add com.google.android.gms com.google.android.gms.unstable"
           adb shell su -c "magisk --denylist add com.google.android.gms com.google.android.gms.persistent"
           adb shell su -c "magisk --denylist add com.android.vending"
-
           echo "--- settings ---"
           adb shell su -c "magisk --sqlite \"SELECT * FROM settings\""
           echo "--- denylist ---"
@@ -371,9 +435,9 @@ jobs:
             else
               adb shell su -c "sh $AS_DIR/as_store.sh set custom_keybox 0"
               adb shell su -c "sh $AS_DIR/as_store.sh set auto_keybox 1"
+              adb shell su -c "sh $AS_DIR/as_store.sh set interval_sec 3600" || true
               adb shell su -c "KEYBOX_BASE_URL='$KEYBOX_BASE_URL' sh $AS_DIR/keybox_fetch.sh" || \
                 echo "::warning::keybox auto-fetch failed; the hourly service will retry"
-              adb shell su -c "sh $AS_DIR/as_store.sh set interval_sec 3600" || true
             fi
 
             adb shell su -c "sh $AS_DIR/as_store.sh dump" || true
@@ -423,6 +487,7 @@ jobs:
             echo "| **Password** | \`${VNC_PASS}\` |"
             echo "| **AVD** | \`${AVD_NAME}\` (API ${ANDROID_API}, google_apis_playstore) |"
             echo "| **Magisk** | \`${MAGISK_VERSION}\` |"
+            echo "| **Keybox** | \`${KEYBOX_MODE}\` |"
             echo ""
             echo "Sign into the Play Store when the display appears."
           } >> "$GITHUB_STEP_SUMMARY"
