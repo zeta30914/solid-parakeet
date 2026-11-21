@@ -54,14 +54,14 @@ jobs:
         run: |
           sdkmanager --install \
             "platforms;android-31" \
-            "system-images;android-31;google_play;x86_64"
+            "system-images;android-31;google_apis_playstore;x86_64"
           yes | sdkmanager --licenses
 
       - name: Shape the vessel in the form of Pixel Five
         run: |
           echo "no" | avdmanager create avd \
             --name "${{ env.AVD_NAME }}" \
-            --package "system-images;android-31;google_play;x86_64" \
+            --package "system-images;android-31;google_apis_playstore;x86_64" \
             --device "pixel_5" \
             --force
 
@@ -145,7 +145,7 @@ jobs:
           ./avdroot install --magisk Magisk.apk
           sleep 5
 
-      # ── LAYER 1 ── AlwaysStrong (TEE + keybox + fingerprint + STRONG)
+      # ── LAYER 1 ── AlwaysStrong
       - name: First seal the gates of STRONG with AlwaysStrong's fire
         run: |
           adb push AlwaysStrong.zip /sdcard/AlwaysStrong.zip
@@ -179,7 +179,7 @@ jobs:
           adb shell su -c "magisk --denylist add com.android.vending"
           adb shell su -c "magisk --denylist ls"
 
-      # ── LAYER 2 ── Shamiko (root hiding — before identity spoof)
+      # ── LAYER 2 ── Shamiko
       - name: Veil the root in Shamiko's ever-darkened sleep
         run: |
           adb push Shamiko.zip /sdcard/Shamiko.zip
@@ -194,7 +194,7 @@ jobs:
           done
           echo "The shadow has fallen."
 
-      # ── LAYER 3 ── DeviceSpoofLab (full Pixel identity)
+      # ── LAYER 3 ── DeviceSpoofLab
       - name: Then dress the ghost in Pixel's name and all its guise
         run: |
           adb push DeviceSpoofLab.zip /sdcard/DeviceSpoofLab.zip
@@ -209,7 +209,7 @@ jobs:
           done
           echo "The Pixel name breathes."
 
-      # ── LAYER 4 ── easySpoof (IMEI, MEID, IMSI, ICCID — always last)
+      # ── LAYER 4 ── easySpoof
       - name: Last cloak the IMEI in a face that none can place
         run: |
           adb push EasySpoof.zip /sdcard/EasySpoof.zip
@@ -269,7 +269,7 @@ jobs:
           echo "========================================"
           echo " Device    : Pixel 5 (pixel_5)"
           echo " Android   : 12 (API 31)"
-          echo " Image     : google_play"
+          echo " Image     : google_apis_playstore"
           echo " Root      : Magisk ${{ env.MAGISK_VERSION }}"
           echo " Layer 1   : AlwaysStrong (TEE + STRONG integrity)"
           echo " Layer 2   : Shamiko (root concealed from GMS)"
