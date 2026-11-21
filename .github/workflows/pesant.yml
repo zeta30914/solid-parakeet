@@ -1,0 +1,417 @@
+name: A Phantom Device Stirs Behind the Veil
+
+
+on:
+  workflow_dispatch:
+    inputs:
+      api_level:
+        description: 'Android API level for the AVD'
+        default: '31'
+        type: choice
+        options: ['31', '33', '34', '35', '36']
+      magisk_version:
+        description: 'Magisk tag to patch the ramdisk with'
+        default: 'v31.1'
+        type: string
+      identity_layer:
+        description: 'Secondary-identifier spoofing layer'
+        default: 'easyspoof'
+        type: choice
+        options:
+          - 'none'
+          - 'easyspoof'
+          - 'devicespooflab'
+      target_packages:
+        description: 'Comma-separated packages easySpoof should spoof'
+        default: 'com.android.vending,com.google.android.gms'
+        type: string
+      keybox_mode:
+        description: 'Keybox source for AlwaysStrong'
+        default: 'custom'
+        type: choice
+        options:
+          - 'custom'
+          - 'auto'
+      keybox_base_url:
+        description: 'Mirror used when keybox_mode is auto'
+        default: 'https://evoker.qzz.io'
+        type: string
+      keybox_file:
+        description: 'Repo path read when keybox_mode is custom (secret wins if set)'
+        default: 'keybox.xml'
+        type: string
+
+concurrency:
+  group: phantom-device
+  cancel-in-progress: false
+
+jobs:
+  phantom:
+    name: The weaver crafts a vessel from the mist
+    runs-on: ubuntu-24.04
+    timeout-minutes: 400
+    env:
+      ANDROID_API: ${{ inputs.api_level }}
+      DEVICE_ID: pixel_5
+      ARCH: x86_64
+      AVD_NAME: Phantom_API${{ inputs.api_level }}
+      MAGISK_VERSION: ${{ inputs.magisk_version }}
+      SYSIMG: system-images;android-${{ inputs.api_level }};google_apis_playstore;x86_64
+      IDENTITY_LAYER: ${{ inputs.identity_layer }}
+      TARGET_PACKAGES: ${{ inputs.target_packages }}
+      EASYSPOOF_REPO: TOMMASO26175/easySpoof
+      NDK_VERSION: 26.1.10909125
+      KEYBOX_MODE: ${{ inputs.keybox_mode }}
+      KEYBOX_BASE_URL: ${{ inputs.keybox_base_url }}
+      CUSTOM_KEYBOX_B64: ${{ secrets.CUSTOM_KEYBOX_B64 }}
+      KEYBOX_FILE: ${{ inputs.keybox_file }}
+      REPO_PRIVATE: ${{ github.event.repository.private }}
+
+    steps:
+      - name: The loom is set, the ancient gears begin to turn
+        uses: actions/checkout@v4
+
+      - name: A slender thread is cast across the hidden sea
+        uses: tailscale/github-action@v4
+        with:
+          authkey: ${{ secrets.TAILSCALE_AUTH_KEY }}
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:ci
+          hostname: phantom-gh-${{ github.run_id }}
+          ping: ${{ vars.TS_PING_TARGET }}
+
+      - name: A foundation laid in stone to hold the coming weight
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: The earth is tilled and salted for the work ahead
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            qemu-system-x86 cpu-checker x11vnc xvfb file curl wget jq unzip openssl
+          sudo adduser "$USER" kvm || true
+          sudo chmod 666 /dev/kvm 2>/dev/null || true
+          sudo kvm-ok || echo "::warning::KVM not available — emulator will fall back to software (very slow)"
+
+      - name: The library of ancient thoughts is opened wide
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools emulator'
+
+      - name: The glass is cast, and the false idols are swept away
+        run: |
+          sdkmanager --install "$SYSIMG" "platforms;android-$ANDROID_API" >/dev/null
+
+          IMGDIR="$ANDROID_SDK_ROOT/${SYSIMG//;//}"
+          echo "Image dir: $IMGDIR"
+          ls "$IMGDIR" | head -20
+
+          devices_xml_ok() {
+            [ -s "$1" ] || return 1
+            python3 -c 'import sys,xml.etree.ElementTree as E; L=lambda t:t.split("}")[-1]; r=E.parse(sys.argv[1]).getroot(); sys.exit(0 if any(L(d.tag)=="device" and any(L(c.tag)=="name" for c in d) for d in r) else 1)' "$1" 2>/dev/null
+          }
+
+          if [ -f "$IMGDIR/devices.xml" ]; then
+            if devices_xml_ok "$IMGDIR/devices.xml"; then
+              echo "devices.xml is present and valid — keeping it."
+            else
+              echo "Removing unusable devices.xml (empty, malformed, or no <d:device>/<d:name>)."
+              rm -f "$IMGDIR/devices.xml"
+            fi
+          else
+            echo "No devices.xml shipped with this image — nothing to do."
+          fi
+
+          avdmanager delete avd -n "$AVD_NAME" >/dev/null 2>&1 || true
+          rm -rf "$HOME/.android/avd/${AVD_NAME}.avd" "$HOME/.android/avd/${AVD_NAME}.ini"
+
+          echo "no" | avdmanager create avd \
+            --name "$AVD_NAME" \
+            --package "$SYSIMG" \
+            --device "$DEVICE_ID" \
+            --force
+          echo "Form sculpted and ready."
+
+          emulator -list-avds | grep -qx "$AVD_NAME" \
+            || { echo "::error::AVD $AVD_NAME was not created"; exit 1; }
+
+      - name: A borrowed face is stitched from the outer dark
+        if: inputs.identity_layer == 'easyspoof'
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          echo "::group::install ndk + dex toolchain"
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          set +e
+          sdkmanager --install "ndk;$NDK_VERSION" "platforms;android-34" "build-tools;34.0.0"
+          SDK_RC=$?
+          set -e
+          if [ "$SDK_RC" -ne 0 ]; then
+            echo "::error::sdkmanager failed ($SDK_RC) installing NDK/platform/build-tools"
+            exit "$SDK_RC"
+          fi
+          NDK="$ANDROID_SDK_ROOT/ndk/$NDK_VERSION"
+          [ -x "$NDK/ndk-build" ] || fail "ndk-build missing at $NDK"
+          echo "::endgroup::"
+
+          echo "::group::fetch easySpoof source"
+          curl -fsSL "https://codeload.github.com/$EASYSPOOF_REPO/tar.gz/refs/heads/main" -o es.tar.gz
+          tar xzf es.tar.gz
+          SRC="$(ls -d easySpoof-*/ | head -1)zygisk"
+          [ -f "$SRC/jni/Android.mk" ] || fail "easySpoof source layout changed"
+          echo "::endgroup::"
+
+          echo "::group::ndk-build (x86_64 + arm64-v8a)"
+          cd "$SRC"
+          "$NDK/ndk-build" NDK_PROJECT_PATH="$PWD" \
+            APP_BUILD_SCRIPT="$PWD/jni/Android.mk" \
+            NDK_APPLICATION_MK="$PWD/jni/Application.mk" -j4
+          [ -f libs/x86_64/libeasyspoof.so ] || fail "x86_64 build failed"
+          echo "::endgroup::"
+
+          echo "::group::spoof.dex (javac + d8)"
+          AJAR="$ANDROID_SDK_ROOT/platforms/android-34/android.jar"
+          D8="$ANDROID_SDK_ROOT/build-tools/34.0.0/d8"
+          rm -rf build/dexclasses && mkdir -p build/dexclasses
+          javac -source 8 -target 8 -Xlint:-options -cp "$AJAR" -d build/dexclasses \
+            $(find module/java -name '*.java')
+          "$D8" --min-api 26 --lib "$AJAR" --output module \
+            $(find build/dexclasses -name '*.class')
+          mv -f module/classes.dex module/spoof.dex
+          echo "::endgroup::"
+
+          echo "::group::stage module zip"
+          rm -rf dist && mkdir -p dist/stage/zygisk dist/stage/META-INF/com/google/android
+          cp module/module.prop module/customize.sh module/targets.txt module/profile.conf dist/stage/
+          cp module/META-INF/com/google/android/update-binary \
+             module/META-INF/com/google/android/updater-script \
+             dist/stage/META-INF/com/google/android/
+          cp libs/arm64-v8a/libeasyspoof.so dist/stage/zygisk/arm64-v8a.so
+          cp libs/x86_64/libeasyspoof.so      dist/stage/zygisk/x86_64.so
+          cp module/liblsplant_arm64.so module/liblsplant_x86_64.so module/spoof.dex dist/stage/
+
+          {
+            echo "# EasySpoof Zygisk - generated targets"
+            echo "# one package per line; '*' = all apps"
+            tr ',' '\n' <<< "$TARGET_PACKAGES" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | sed '/^$/d'
+          } > dist/stage/targets.txt
+          echo "targets:"; cat dist/stage/targets.txt
+
+          cd dist/stage
+          zip -qr ../EasySpoof-Zygisk.zip .
+          cd "$GITHUB_WORKSPACE"
+          cp "$SRC/dist/EasySpoof-Zygisk.zip" .
+          [ -f EasySpoof-Zygisk.zip ] || fail "zip did not land in the workspace root"
+          unzip -l EasySpoof-Zygisk.zip | tail -5
+          echo "::endgroup::"
+          echo "EasySpoof-Zygisk.zip built from source."
+
+      - name: The relics are gathered from the outer dark
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+
+          wget -q --tries=3 "https://github.com/topjohnwu/Magisk/releases/download/${MAGISK_VERSION}/Magisk-${MAGISK_VERSION}.apk" -O Magisk.apk
+
+          wget -q --tries=3 "https://github.com/ejfkdev/avdroot/releases/download/v0.1.1/avdroot_linux_amd64" -O avdroot
+          chmod +x avdroot
+
+          AS_URL=$(curl -fsSL "https://gitlab.com/api/v4/projects/Evokerr%2FAlwaysStrong/releases/v1.0.6.1" \
+            | jq -r '.assets.links[]
+                     | select(.name|endswith(".zip"))
+                     | select(.name|test("-(inject|nopif)")|not)
+                     | .url' | head -1)
+          [ -n "$AS_URL" ] || fail "Could not resolve an AlwaysStrong release asset"
+          wget -q --tries=3 "$AS_URL" -O AlwaysStrong.zip
+
+          wget -q --tries=3 "https://github.com/LSPosed/LSPosed.github.io/releases/download/shamiko-414/Shamiko-v1.2.5-414-release.zip" -O Shamiko.zip
+
+          if [ "$IDENTITY_LAYER" = "devicespooflab" ]; then
+            DSL_URL=$(curl -fsSL https://api.github.com/repos/yubunus/DeviceSpoofLab-Magisk/releases/latest \
+              | jq -r '[.assets[] | select(.name|endswith(".zip")) | .browser_download_url][0] // empty')
+            DSL_URL=${DSL_URL:-https://github.com/yubunus/DeviceSpoofLab-Magisk/releases/download/v3.1/devicespooflab-v3.1.zip}
+            wget -q --tries=3 "$DSL_URL" -O DeviceSpoofLab.zip
+          fi
+
+          if [ "$IDENTITY_LAYER" = "easyspoof" ]; then
+            [ -f EasySpoof-Zygisk.zip ] || fail "EasySpoof-Zygisk.zip was not built"
+            cp EasySpoof-Zygisk.zip EasySpoof.zip
+          fi
+
+          for f in Magisk.apk AlwaysStrong.zip Shamiko.zip DeviceSpoofLab.zip EasySpoof.zip; do
+            [ -f "$f" ] || continue
+            [ -s "$f" ] || fail "$f is empty"
+            if file "$f" | grep -qi 'html'; then fail "$f is an HTML error page"; fi
+            [ "$(head -c2 "$f")" = "PK" ] || fail "$f is not a ZIP/APK container"
+            unzip -lq "$f" >/dev/null 2>&1 || fail "$f has an unreadable central directory"
+            printf '  ok  %-22s %s bytes\n' "$f" "$(wc -c < "$f" | tr -d ' ')"
+          done
+          ./avdroot --help >/dev/null || fail "avdroot binary will not run on this runner"
+          echo "All relics confirmed solid."
+
+      - name: The first great seal is broken, binding root to core
+        run: |
+          ./avdroot root "$AVD_NAME" \
+            --magisk "$PWD/Magisk.apk" \
+            --no-install \
+            --yes \
+            --emulator-args "-no-audio -no-boot-anim -no-window -gpu swiftshader_indirect"
+          ./avdroot verify "$AVD_NAME"
+          adb shell su -c id
+
+      - name: The hidden switches are found, and the eye is opened
+        run: |
+          set -euo pipefail
+          adb shell su -c "magisk --sqlite \"INSERT OR REPLACE INTO settings (key,value) VALUES('zygisk',1)\""
+
+          adb shell su -c "magisk --denylist disable" || true
+
+          adb shell su -c "magisk --denylist add com.google.android.gms"
+          adb shell su -c "magisk --denylist add com.google.android.gms com.google.android.gms.unstable"
+          adb shell su -c "magisk --denylist add com.google.android.gms com.google.android.gms.persistent"
+          adb shell su -c "magisk --denylist add com.android.vending"
+
+          echo "--- settings ---"
+          adb shell su -c "magisk --sqlite \"SELECT * FROM settings\""
+          echo "--- denylist ---"
+          adb shell su -c "magisk --denylist ls"
+
+      - name: The veils and the borrowed names are laid in their true order
+        run: |
+          set -euo pipefail
+          install_module() {
+            adb push "$1" "/data/local/tmp/$1" >/dev/null
+            adb shell su -c "magisk --install-module /data/local/tmp/$1" | tail -5
+            adb shell rm -f "/data/local/tmp/$1"
+          }
+
+          install_module Shamiko.zip
+
+          if [ -f AlwaysStrong.zip ]; then
+            install_module AlwaysStrong.zip
+            echo "AlwaysStrong flashed (default build, PlayIntegrityFork engine)."
+          fi
+
+          if [ -f EasySpoof.zip ]; then
+            install_module EasySpoof.zip
+            echo "EasySpoof flashed (native + Build.* + LSPlant Java hooks)."
+          fi
+
+          if [ -f DeviceSpoofLab.zip ]; then
+            install_module DeviceSpoofLab.zip
+            echo "DeviceSpoofLab flashed; a persona still has to be activated in its WebUI."
+          fi
+
+          echo "Resting before the next breath..."
+          adb reboot
+          adb wait-for-device
+          until [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; do sleep 5; done
+          sleep 15
+
+          echo "--- module state ---"
+          adb shell su -c "ls /data/adb/modules/"
+          adb shell su -c "cat /data/adb/magisk/util_functions.sh >/dev/null"; echo "magisk env ok"
+
+          if [ -f AlwaysStrong.zip ]; then
+            AS_DIR=/data/adb/modules/tricky_store
+
+            if [ "$KEYBOX_MODE" = "custom" ]; then
+              adb shell su -c "sh $AS_DIR/as_store.sh set custom_keybox 1"
+              adb shell su -c "sh $AS_DIR/as_store.sh set auto_keybox 0"
+              SRC_KEYBOX=""
+              if [ -n "$CUSTOM_KEYBOX_B64" ]; then
+                printf '%s' "$CUSTOM_KEYBOX_B64" | base64 -d > /tmp/keybox.xml
+                grep -q 'Keybox' /tmp/keybox.xml || { echo "::error::CUSTOM_KEYBOX_B64 did not decode to a keybox"; exit 1; }
+                SRC_KEYBOX=/tmp/keybox.xml
+                echo "Keybox source: secrets.CUSTOM_KEYBOX_B64"
+              elif [ -f "$KEYBOX_FILE" ]; then
+                grep -q 'Keybox' "$KEYBOX_FILE" || { echo "::error::$KEYBOX_FILE is not a keybox"; exit 1; }
+                SRC_KEYBOX="$KEYBOX_FILE"
+                echo "Keybox source: repo file $KEYBOX_FILE"
+                if [ "$REPO_PRIVATE" = "true" ]; then
+                  echo "$KEYBOX_FILE is committed to a private repo - accepted."
+                elif git ls-files --error-unmatch "$KEYBOX_FILE" >/dev/null 2>&1; then
+                  echo "::warning::$KEYBOX_FILE is TRACKED IN A PUBLIC REPO - anyone can read it"
+                  echo "::warning::a shared keybox gets revoked, and a revoked one fails STRONG silently"
+                  echo "::warning::rotate to secrets.CUSTOM_KEYBOX_B64 and 'git rm --cached $KEYBOX_FILE'"
+                fi
+              else
+                echo "::warning::keybox_mode=custom but neither $KEYBOX_FILE nor CUSTOM_KEYBOX_B64 exists"
+                echo "::warning::the installer-seeded demo keybox stays in place (public, never STRONG)"
+                echo "::warning::add $KEYBOX_FILE to the repo, set CUSTOM_KEYBOX_B64, or drop one via VNC"
+              fi
+
+              if [ -n "$SRC_KEYBOX" ]; then
+                adb push "$SRC_KEYBOX" /data/local/tmp/keybox.xml >/dev/null
+                adb shell su -c "cp /data/local/tmp/keybox.xml /data/adb/tricky_store/keybox.xml"
+                adb shell su -c "chmod 600 /data/adb/tricky_store/keybox.xml"
+                adb shell su -c "rm -f /data/local/tmp/keybox.xml"
+                adb shell su -c "chown 0:0 /data/adb/tricky_store/keybox.xml" || true
+                [ "$SRC_KEYBOX" = "/tmp/keybox.xml" ] && rm -f /tmp/keybox.xml
+                echo "Keybox installed ($(wc -c < "$SRC_KEYBOX" 2>/dev/null || echo '?') bytes)"
+              fi
+            else
+              adb shell su -c "sh $AS_DIR/as_store.sh set custom_keybox 0"
+              adb shell su -c "sh $AS_DIR/as_store.sh set auto_keybox 1"
+              adb shell su -c "KEYBOX_BASE_URL='$KEYBOX_BASE_URL' sh $AS_DIR/keybox_fetch.sh" || \
+                echo "::warning::keybox auto-fetch failed; the hourly service will retry"
+              adb shell su -c "sh $AS_DIR/as_store.sh set interval_sec 3600" || true
+            fi
+
+            adb shell su -c "sh $AS_DIR/as_store.sh dump" || true
+            adb shell su -c "grep -c 'Keybox' /data/adb/tricky_store/keybox.xml" || true
+            adb shell su -c "wc -c < /data/adb/tricky_store/keybox.xml" || true
+            adb shell su -c "grep -c 'PRIVATE KEY' /data/adb/tricky_store/keybox.xml" || true
+
+            adb shell su -c "sh $AS_DIR/action.sh" || true
+            sleep 20
+            adb shell su -c "cat /data/adb/tricky_store/target.txt" || true
+            adb shell su -c "ls -l /data/adb/tricky_store/keybox.xml" || true
+          fi
+
+          if [ -f EasySpoof.zip ]; then
+            ES_DIR=/data/adb/modules/easyspoof_zygisk
+            adb shell su -c "cat $ES_DIR/targets.txt" || true
+            if [ -f AlwaysStrong.zip ]; then
+              tr ',' '\n' <<< "$TARGET_PACKAGES" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | sed '/^$/d' | while read -r p; do
+                adb shell su -c "echo -e '$p\toff' >> /data/adb/tricky_store/alwaysstrong/apps.map" || true
+              done
+              adb shell su -c "sh /data/adb/modules/tricky_store/action.sh" || true
+              adb shell su -c "cat /data/adb/tricky_store/target.txt" || true
+            fi
+          fi
+
+          adb shell su -c "getprop ro.product.model; getprop ro.product.brand; getprop ro.build.fingerprint" || true
+
+      - name: A bridge is built where shadow meets the morning light
+        run: |
+          set -euo pipefail
+          VNC_PASS=$(openssl rand -base64 12 | tr -dc 'a-zA-Z0-9' | head -c 8)
+          printf '%s\n' "$VNC_PASS" > /tmp/vncpass.txt
+          chmod 600 /tmp/vncpass.txt
+          echo "::add-mask::$VNC_PASS"
+
+          pgrep -x Xvfb >/dev/null || { Xvfb :1 -screen 0 1080x1920x24 & sleep 2; }
+          DISPLAY=:1 x11vnc -display :1 -passwdfile /tmp/vncpass.txt \
+            -rfbport 5900 -forever -shared -bg -o /tmp/sight.log
+
+          TS_IP=$(tailscale ip -4 | head -1)
+          {
+            echo "### The pathway is open"
+            echo ""
+            echo "| | |"
+            echo "|---|---|"
+            echo "| **Address** | \`${TS_IP}:5900\` |"
+            echo "| **Password** | \`${VNC_PASS}\` |"
+            echo "| **AVD** | \`${AVD_NAME}\` (API ${ANDROID_API}, google_apis_playstore) |"
+            echo "| **Magisk** | \`${MAGISK_VERSION}\` |"
+            echo ""
+            echo "Sign into the Play Store when the display appears."
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "Listening on ${TS_IP}:5900"
+
+          sudo tailscale status || true
+          sleep 21600
