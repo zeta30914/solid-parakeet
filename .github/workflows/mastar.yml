@@ -2,8 +2,6 @@ name: "All The World's A Stage"
 
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
 
 permissions:
   contents: read
