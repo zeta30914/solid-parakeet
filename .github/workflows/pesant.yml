@@ -451,101 +451,90 @@ jobs:
           echo "--- how does the device reach root? ---"
           adb shell "pwd; echo \"PATH=\$PATH\"; command -v su; ls -l /debug_ramdisk 2>/dev/null | head" || true
 
-          ROOT_MODE="none"
-          SU_BIN=""
-          if [ "$(adb shell id -u 2>/dev/null | tr -d '\r')" != "0" ]; then
-            adb root >/dev/null 2>&1 || true
-            sleep 3
-            adb wait-for-device || true
-          fi
-          if [ "$(adb shell id -u 2>/dev/null | tr -d '\r')" = "0" ]; then
-            ROOT_MODE="adbroot"
-            echo "the adb shell is uid 0: privileged commands need no su at all"
-          else
-            for cand in /debug_ramdisk/su /sbin/su /data/adb/magisk/su /system/bin/su; do
-              if adb shell "$cand -c id" 2>/dev/null | grep -q 'uid=0'; then
-                ROOT_MODE="su-path"; SU_BIN="$cand"
-                echo "Magisk su answers at $cand"
-                break
-              fi
-            done
-          fi
-          if [ "$ROOT_MODE" = "none" ]; then
-            for cand in /debug_ramdisk/magisk /sbin/magisk; do
-              if adb shell "$cand su -c id" 2>/dev/null | grep -q 'uid=0'; then
-                ROOT_MODE="magisk-applet"; SU_BIN="$cand su"
-                echo "Magisk's su applet answers through $cand"
-                break
-              fi
-            done
-          fi
-          if [ "$ROOT_MODE" = "none" ]; then
-            echo "::error::no path to root: the shell is not uid 0 and no su variant answered"
-            echo "::error::image_tag=google_apis is the setting that gives a rootable, debuggable image"
-            adb shell "ls -l /debug_ramdisk 2>/dev/null; command -v su" || true
-            echo "SU_WORKS=0" >> "$GITHUB_ENV"
-            exit 1
-          fi
-          echo "root mode: $ROOT_MODE ${SU_BIN:+(via $SU_BIN)}"
-          echo "$ROOT_MODE|$SU_BIN" > /tmp/rootmode
-          echo "ROOT_MODE=$ROOT_MODE" >> "$GITHUB_ENV"
-          echo "SU_WORKS=1" >> "$GITHUB_ENV"
-
           cat > asroot <<'ROOTWRAP'
           #!/usr/bin/env bash
-          set -euo pipefail
-          IFS='|' read -r mode subin < <(cat /tmp/rootmode 2>/dev/null || echo 'none|')
-          case "$mode" in
-            adbroot)
-              for _ in $(seq 1 20); do
-                if [ "$(timeout 20 adb shell id -u 2>/dev/null | tr -d '\r')" = "0" ]; then
-                  exec adb shell "$1"
+          set -uo pipefail
+          cmd="${1:?asroot: no command given}"
+          tmp=$(mktemp)
+          printf '%s\n' "$cmd" > "$tmp"
+          adb push "$tmp" /data/local/tmp/asroot.sh >/dev/null 2>&1 || { echo "asroot: push failed" >&2; rm -f "$tmp"; exit 1; }
+          rm -f "$tmp"
+          timeout 20 adb shell chmod 644 /data/local/tmp/asroot.sh >/dev/null 2>&1 || true
+          script="sh /data/local/tmp/asroot.sh"
+
+          has() { timeout 20 adb shell "test -e $1" >/dev/null 2>&1; }
+          shelluid() { timeout 25 adb shell id -u 2>/dev/null | tr -d '\r'; }
+
+          try_route() {
+            case "$1" in
+              adbroot)
+                if [ "$(shelluid)" != "0" ]; then
+                  timeout 40 adb root >/dev/null 2>&1 || true
+                  timeout 60 adb wait-for-device >/dev/null 2>&1 || true
                 fi
-                timeout 30 adb root >/dev/null 2>&1 || true
-                timeout 60 adb wait-for-device >/dev/null 2>&1 || true
-                sleep 2
-              done
-              echo "could not obtain a root shell after 20 attempts (mode=adbroot)" >&2
-              exit 1
-              ;;
-            su-path)       exec adb shell "$subin -c '$1'" ;;
-            magisk-applet) exec adb shell "$subin -c '$1'" ;;
-            *) echo "root is not available (mode=$mode)" >&2; exit 1 ;;
-          esac
+                [ "$(shelluid)" = "0" ] || return 1
+                timeout 180 adb shell "$script"
+                ;;
+              magisk-su)   timeout 180 adb shell "$2 -c '$script'" ;;
+              magisk-applet) timeout 180 adb shell "$2 su -c '$script'" ;;
+              aosp-su)     timeout 180 adb shell "echo '$script' | $2 0" ;;
+            esac
+          }
+
+          routes=(adbroot)
+          has /debug_ramdisk/su   && routes+=("magisk-su|/debug_ramdisk/su")
+          has /data/adb/magisk/magisk && routes+=("magisk-applet|/data/adb/magisk/magisk")
+          has /sbin/magisk        && routes+=("magisk-applet|/sbin/magisk")
+          has /system/xbin/su     && routes+=("aosp-su|/system/xbin/su")
+          has /system/bin/su      && routes+=("aosp-su|/system/bin/su")
+
+          for route in "${routes[@]}"; do
+            name="${route%%|*}"
+            bin=""
+            [ "$name" = "$route" ] || bin="${route#*|}"
+            out=$(try_route "$name" "$bin" 2>/dev/null)
+            rc=$?
+            if [ $rc -eq 0 ] && [ -n "$out" ]; then
+              printf '%s' "$out"
+              echo "$name${bin:+ ($bin)}" > /tmp/asroot.route
+              exit 0
+            fi
+          done
+          echo "asroot: no route to root worked: ${routes[*]}" >&2
+          exit 1
           ROOTWRAP
           chmod +x asroot
+          rm -f /tmp/asroot.route
           echo "$GITHUB_WORKSPACE" >> "$GITHUB_PATH"
           echo "--- wrapper smoke test ---"
           ./asroot "id"
+          ROUTE="$(cat /tmp/asroot.route 2>/dev/null || echo none)"
+          echo "root established via: $ROUTE"
+          echo "ROOT_VIA=$ROUTE" >> "$GITHUB_ENV"
+          if [ "$ROUTE" = "none" ]; then
+            echo "::error::no route to root: adb root, Magisk su, and the image su all failed"
+            adb shell "id; ls -l /debug_ramdisk 2>/dev/null" || true
+            exit 1
+          fi
 
           echo "--- where is the magisk binary? ---"
           MAGISK_BIN=""
-          for cand in /debug_ramdisk/magisk /sbin/magisk /data/adb/magisk/magisk; do
-            if ./asroot "ls $cand 2>/dev/null" | tr -d '\r' | grep -qx "$cand"; then
+          for cand in /debug_ramdisk/magisk /data/adb/magisk/magisk /sbin/magisk; do
+            if ./asroot "test -x $cand && echo yes" | tr -d '\r' | grep -qx yes; then
               MAGISK_BIN="$cand"; break
             fi
           done
-          if [ -z "$MAGISK_BIN" ]; then
-            MAGISK_BIN=$(./asroot "command -v magisk 2>/dev/null" | tr -d '\r' | head -1 || true)
-          fi
-          if [ -z "$MAGISK_BIN" ]; then
-            echo "::error::the magisk binary is on no known path; the ramdisk patch did not take"
-            ./asroot "ls -l /debug_ramdisk /sbin 2>/dev/null | head -30" || true
-            exit 1
-          fi
+          [ -n "$MAGISK_BIN" ] || { echo "::error::the magisk binary is on no known path"; ./asroot "ls -l /debug_ramdisk" || true; exit 1; }
           echo "MAGISK_BIN=$MAGISK_BIN"
           ./asroot "$MAGISK_BIN -v"
+          echo "MAGISK_BIN=$MAGISK_BIN" >> "$GITHUB_ENV"
 
           echo "--- Magisk's environment on the device ---"
-          ./asroot "ls /data/adb/magisk" || true
           if ! ./asroot "test -f /data/adb/magisk/util_functions.sh && echo present" | tr -d '\r' | grep -qx present; then
-            echo "::error::/data/adb/magisk is missing or incomplete after the restart"
-            echo "::error::this is what 'Incomplete Magisk install' means: --install-module needs it"
-            echo "::error::the restart is wiping userdata, so drop -wipe-data from --emulator-args"
+            echo "::error::/data/adb/magisk is incomplete; --install-module will refuse with 'Incomplete Magisk install'"
             exit 1
           fi
-          echo "Magisk's environment survived the restart."
-          echo "MAGISK_BIN=$MAGISK_BIN" >> "$GITHUB_ENV"
+          echo "Magisk's environment is complete."
 
       - name: The hidden switches are found, and the eye is opened
         run: |
