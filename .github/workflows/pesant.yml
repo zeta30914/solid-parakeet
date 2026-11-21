@@ -828,6 +828,60 @@ jobs:
 
           ./asroot "getprop ro.product.model; getprop ro.product.brand; getprop ro.build.fingerprint" || true
 
+      - name: The signet is hung where the eye can find it
+        run: |
+          set -euo pipefail
+          export PATH="$ANDROID_SDK_ROOT/emulator:$ANDROID_SDK_ROOT/platform-tools:$PATH"
+          echo "MAGISK_APP=0" >> "$GITHUB_ENV"
+          echo "STORE_ICON=0" >> "$GITHUB_ENV"
+
+          echo "--- installing the Magisk manager app ---"
+          if [ -f "$GITHUB_WORKSPACE/Magisk.apk" ]; then
+            adb install -r -g "$GITHUB_WORKSPACE/Magisk.apk" || echo "::warning::adb install of the Magisk app failed"
+          else
+            echo "::warning::Magisk.apk is not in the workspace"
+          fi
+          sleep 5
+          if adb shell pm list packages 2>/dev/null | tr -d '\r' | grep -q topjohnwu; then
+            echo "Magisk app installed: $(adb shell pm list packages | tr -d '\r' | grep topjohnwu | head -1)"
+            echo "MAGISK_APP=1" >> "$GITHUB_ENV"
+          else
+            echo "::warning::the Magisk app did not install"
+          fi
+
+          echo "--- where does the store actually live, and can the launcher see it? ---"
+          adb shell "pm list packages -f 2>/dev/null | grep vending" | tr -d '\r' || true
+          adb shell "pm list packages -e 2>/dev/null | grep vending" | tr -d '\r' || true
+          echo "resolve-activity:"
+          adb shell "cmd package resolve-activity --brief -c android.intent.category.LAUNCHER com.android.vending 2>/dev/null" | tr -d '\r' | tail -3 || true
+          if [ -f "$GITHUB_WORKSPACE/Phonesky.apk" ] && command -v aapt >/dev/null 2>&1; then
+            echo "launchable-activity per the APK itself:"
+            aapt dump badging "$GITHUB_WORKSPACE/Phonesky.apk" 2>/dev/null | grep -m3 -E "launchable-activity|package: name" || true
+          fi
+
+          echo "--- nudging it into a launchable state ---"
+          adb shell "pm enable --user 0 com.android.vending" 2>&1 | tr -d '\r' || true
+          STORE_ACT=""
+          for act in com.android.vending/com.google.android.finsky.activities.MainActivity \
+                     com.android.vending/com.android.vending.AssetBrowserActivity \
+                     com.android.vending/.AssetBrowserActivity; do
+            if adb shell "cmd package resolve-activity --brief -n $act 2>/dev/null" | tr -d '\r' | grep -q "$act"; then
+              STORE_ACT="$act"; break
+            fi
+          done
+          if [ -n "$STORE_ACT" ]; then
+            echo "bringing the store to the front with $STORE_ACT"
+            adb shell "am start -n $STORE_ACT" 2>&1 | tr -d '\r' | head -3 || true
+            echo "STORE_ICON=1" >> "$GITHUB_ENV"
+          else
+            echo "::warning::no launcher activity resolved for com.android.vending"
+          fi
+
+          sleep 3
+          adb shell "input keyevent KEYCODE_HOME" || true
+          echo "--- drawer contents, for the record ---"
+          adb shell "cmd package query-activities -a android.intent.action.MAIN -c android.intent.category.LAUNCHER 2>/dev/null | grep -E 'packageName|name=' | head -20" | tr -d '\r' || true
+
       - name: A bridge is built where shadow meets the morning light
         run: |
           set -euo pipefail
@@ -1035,7 +1089,8 @@ jobs:
             echo "| **Root** | \`${ROOT_VIA:-unknown}\` |"
             echo "| **Magisk** | \`${MAGISK_BIN:-?}\` ${MAGISK_VERSION} |"
             echo "| **Keybox** | \`${KEYBOX_MODE}\` |"
-            echo "| **Play Store** | \`${PLAYSTORE:-0}\` (1 = installed and launched) |"
+            echo "| **Play Store** | \`${PLAYSTORE:-0}\` installed, launcher=\`${STORE_ICON:-0}\` |"
+            echo "| **Magisk app** | \`${MAGISK_APP:-0}\` (1 = icon in the drawer) |"
             echo ""
             echo "Left of the screen is the phone; the terminal beside it is a shell on the"
             echo "runner, with adb and \`asroot\` already on PATH. Keep the terminal focused to"
