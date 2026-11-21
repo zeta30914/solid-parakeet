@@ -68,12 +68,18 @@ jobs:
             "system-images;android-${{ env.ANDROID_API }};google_apis_playstore;${{ env.ARCH }}"
           yes | sdkmanager --licenses
 
-          # Inject missing devices.xml that newer system images omit
+          # FIX: correct namespace version is /8, not /7
+          # Schema validator rejects empty <d:devices/> self-closing tag
+          # Must use version 8 namespace or avdmanager throws cvc-complex-type error
           SYSIMG="$ANDROID_SDK_ROOT/system-images/android-${{ env.ANDROID_API }}/google_apis_playstore/${{ env.ARCH }}"
           if [ ! -f "$SYSIMG/devices.xml" ]; then
-            echo '<?xml version="1.0" encoding="UTF-8"?><d:devices xmlns:d="http://schemas.android.com/sdk/devices/1" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"/>' \
-              > "$SYSIMG/devices.xml"
-            echo "devices.xml stub written."
+            cat > "$SYSIMG/devices.xml" << 'DEVEOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<d:devices xmlns:d="http://schemas.android.com/sdk/devices/8"
+           xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+</d:devices>
+DEVEOF
+            echo "devices.xml stub written with namespace version 8."
           fi
 
           echo "no" | avdmanager create avd \
@@ -86,41 +92,62 @@ jobs:
       # ── 7 ────────────────────────────────────────────────────────────────
       - name: The relics are gathered from the outer dark
         run: |
-          # Magisk
-          wget -q "https://github.com/topjohnwu/Magisk/releases/download/${{ env.MAGISK_VERSION }}/Magisk-${{ env.MAGISK_VERSION }}.apk" \
+          # --- Magisk (stable v26.4) ---
+          wget -q \
+            "https://github.com/topjohnwu/Magisk/releases/download/${{ env.MAGISK_VERSION }}/Magisk-${{ env.MAGISK_VERSION }}.apk" \
             -O Magisk.apk
 
-          # avdroot v0.1.1
-          wget -q "https://github.com/ejfkdev/avdroot/releases/download/v0.1.1/avdroot-linux-amd64" \
-            -O avdroot
+          # --- avdroot (FIX: underscore not hyphen in archive name) ---
+          wget -q \
+            "https://github.com/ejfkdev/avdroot/releases/download/v0.1.1/avdroot_linux_amd64.tar.gz" \
+            -O avdroot.tar.gz
+          tar -xzf avdroot.tar.gz
+          # Binary inside tar may be avdroot_linux_amd64 or avdroot — handle both
+          if [ -f avdroot_linux_amd64 ]; then
+            mv avdroot_linux_amd64 avdroot
+          fi
           chmod +x avdroot
 
-          # AlwaysStrong v1.0.6.1 — GitLab, pinned direct URL
-          wget -q "https://gitlab.com/Evokerr/AlwaysStrong/-/releases/v1.0.6.1/downloads/AlwaysStrong-v1.0.6.1.zip" \
+          # --- AlwaysStrong v1.0.6.1 (FIX: use github.com/evoker0 mirror, not GitLab) ---
+          wget -q \
+            "https://github.com/evoker0/AlwaysStrong/releases/download/v1.0.6.1/AlwaysStrong-v1.0.6.1.zip" \
             -O AlwaysStrong.zip
 
-          # Shamiko — pinned to v1.2.5 tag shamiko-414
-          wget -q "https://github.com/LSPosed/LSPosed.github.io/releases/download/shamiko-414/Shamiko-v1.2.5-414-release.zip" \
+          # --- Shamiko v1.2.5 tag shamiko-414 (pinned, confirmed current) ---
+          wget -q \
+            "https://github.com/LSPosed/LSPosed.github.io/releases/download/shamiko-414/Shamiko-v1.2.5-414-release.zip" \
             -O Shamiko.zip
 
-          # DeviceSpoofLab — resolve latest via GitHub API
-          DSL_URL=$(curl -s https://api.github.com/repos/yubunus/DeviceSpoofLab-Magisk/releases/latest \
-            | jq -r '.assets[] | select(.name | endswith(".zip")) | .browser_download_url' | head -1)
+          # --- DeviceSpoofLab — resolve latest via GitHub API ---
+          DSL_URL=$(curl -sf https://api.github.com/repos/yubunus/DeviceSpoofLab-Magisk/releases/latest \
+            | jq -r '.assets[] | select(.name | endswith(".zip")) | .browser_download_url' \
+            | head -1)
+          if [ -z "$DSL_URL" ]; then
+            echo "DeviceSpoofLab: no release found via API, check repo."
+            exit 1
+          fi
           wget -q "$DSL_URL" -O DeviceSpoofLab.zip
 
-          # easySpoof — resolve latest via GitHub API
-          ES_URL=$(curl -s https://api.github.com/repos/TOMMASO26175/easySpoof/releases/latest \
-            | jq -r '.assets[] | select(.name | endswith(".zip")) | .browser_download_url' | head -1)
+          # --- easySpoof — resolve latest via GitHub API ---
+          ES_URL=$(curl -sf https://api.github.com/repos/TOMMASO26175/easySpoof/releases/latest \
+            | jq -r '.assets[] | select(.name | endswith(".zip")) | .browser_download_url' \
+            | head -1)
+          if [ -z "$ES_URL" ]; then
+            echo "easySpoof: no release found via API, check repo."
+            exit 1
+          fi
           wget -q "$ES_URL" -O EasySpoof.zip
 
-          # Validate — fail fast if any file is an HTML error page
+          # --- Validate: fail immediately if anything is an HTML error page ---
           for f in Magisk.apk AlwaysStrong.zip Shamiko.zip DeviceSpoofLab.zip EasySpoof.zip; do
-            if file "$f" | grep -qi "html"; then
-              echo "RELIC MISSING OR CORRUPTED: $f"
+            TYPE=$(file --brief "$f")
+            echo "$f — $TYPE"
+            if echo "$TYPE" | grep -qi "html\|ascii text\|empty"; then
+              echo "RELIC MISSING OR CORRUPTED: $f (got: $TYPE)"
               exit 1
             fi
-            echo "$f — confirmed solid."
           done
+          echo "All relics confirmed solid."
 
       # ── 8 ────────────────────────────────────────────────────────────────
       - name: The first great seal is broken, binding root to core
@@ -135,7 +162,7 @@ jobs:
       # ── 9 ────────────────────────────────────────────────────────────────
       - name: The spirit wakes within the chamber of the deep
         run: |
-          # Generate password — 8 chars, write to file, never on command line
+          # Generate password — 8 chars max (x11vnc hard limit)
           VNC_PASS=$(openssl rand -base64 6 | tr -dc 'a-zA-Z0-9' | head -c 8)
           echo "VNC_PASS=$VNC_PASS" >> "$GITHUB_ENV"
           echo "$VNC_PASS" > /tmp/vncpass.txt
@@ -167,7 +194,6 @@ jobs:
         run: |
           adb push AlwaysStrong.zip /data/local/tmp/
           adb shell su -c "magisk --install-module /data/local/tmp/AlwaysStrong.zip"
-          echo "First layer folded in. Resting before the next breath..."
           adb reboot
           adb wait-for-device
           until adb shell getprop sys.boot_completed 2>/dev/null | grep -m1 "^1$"; do
@@ -175,7 +201,7 @@ jobs:
           done
           sleep 15
 
-          # Discover actual module folder — never assume name
+          # Discover actual module folder dynamically
           MODULE_DIR=$(adb shell su -c "ls /data/adb/modules/" | tr -d '\r' | grep -i always | head -1)
           echo "Keybox whispered at: /data/adb/modules/$MODULE_DIR/action.sh"
           adb shell su -c "sh /data/adb/modules/${MODULE_DIR}/action.sh" || true
@@ -184,10 +210,10 @@ jobs:
           # Enable Zygisk
           adb shell su -c "magisk --sqlite \"UPDATE settings SET value=1 WHERE key='zygisk'\""
 
-          # DenyList enforcement OFF — Shamiko requires this
+          # DenyList enforcement OFF — Shamiko requires this or it conflicts
           adb shell su -c "magisk --sqlite \"UPDATE settings SET value=0 WHERE key='denylist'\""
 
-          # Populate DenyList entries (Shamiko hides these)
+          # Populate DenyList entries (Shamiko hides these from GMS)
           adb shell su -c "magisk --denylist add com.google.android.gms"
           adb shell su -c "magisk --denylist add com.google.android.gms.unstable"
           adb shell su -c "magisk --denylist add com.google.android.gms.persistent"
@@ -199,7 +225,6 @@ jobs:
         run: |
           adb push Shamiko.zip /data/local/tmp/
           adb shell su -c "magisk --install-module /data/local/tmp/Shamiko.zip"
-          echo "Second veil drawn. Waiting for stillness..."
           adb reboot
           adb wait-for-device
           until adb shell getprop sys.boot_completed 2>/dev/null | grep -m1 "^1$"; do
@@ -213,7 +238,6 @@ jobs:
         run: |
           adb push DeviceSpoofLab.zip /data/local/tmp/
           adb shell su -c "magisk --install-module /data/local/tmp/DeviceSpoofLab.zip"
-          echo "Third face carved. Letting the stone cool..."
           adb reboot
           adb wait-for-device
           until adb shell getprop sys.boot_completed 2>/dev/null | grep -m1 "^1$"; do
@@ -227,7 +251,6 @@ jobs:
         run: |
           adb push EasySpoof.zip /data/local/tmp/
           adb shell su -c "magisk --install-module /data/local/tmp/EasySpoof.zip"
-          echo "Final mark pressed. One last breath..."
           adb reboot
           adb wait-for-device
           until adb shell getprop sys.boot_completed 2>/dev/null | grep -m1 "^1$"; do
