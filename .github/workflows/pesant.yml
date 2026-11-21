@@ -282,19 +282,48 @@ jobs:
             echo "::warning::/dev/kvm not writable - the emulator picks software accel itself"
           fi
           free -m
+          df -h / /home 2>/dev/null || true
 
           export PATH="$ANDROID_SDK_ROOT/emulator:$ANDROID_SDK_ROOT/platform-tools:$PATH"
+          echo "--- emulator -accel-check ---"
+          emulator -accel-check || true
+          echo "--- versions ---"
+          emulator -version 2>&1 | head -3 || true
+          adb version || true
+
           BA="-no-audio -no-boot-anim -no-window -gpu swiftshader_indirect -no-snapshot -wipe-data"
           launch() {
             echo "launching: emulator -avd $AVD_NAME $BA $1"
             nohup emulator -avd "$AVD_NAME" $BA $1 > /tmp/emulator.log 2>&1 &
             echo $! > /tmp/emulator.pid
+            sleep 20
+            echo "--- first 40 lines of /tmp/emulator.log ---"
+            head -40 /tmp/emulator.log 2>/dev/null || echo "(log is empty - the binary produced no output)"
           }
-          stop_emu() { [ -f /tmp/emulator.pid ] && kill "$(cat /tmp/emulator.pid)" 2>/dev/null || true; adb kill-server || true; sleep 3; }
+          dump_state() {
+            echo "--- process ---"
+            if [ -f /tmp/emulator.pid ] && kill -0 "$(cat /tmp/emulator.pid)" 2>/dev/null; then
+              echo "emulator process alive (pid $(cat /tmp/emulator.pid))"
+            else
+              echo "emulator process is DEAD"
+            fi
+            echo "--- adb devices ---"; adb devices -l || true
+            echo "--- emulator.log (last 80) ---"; tail -80 /tmp/emulator.log 2>/dev/null || true
+            echo "--- avd config ---"
+            sed -n '1,25p' "$HOME/.android/avd/${AVD_NAME}.avd/config.ini" 2>/dev/null || true
+          }
+          stop_emu() {
+            [ -f /tmp/emulator.pid ] && kill "$(cat /tmp/emulator.pid)" 2>/dev/null || true
+            adb kill-server || true
+            sleep 3
+          }
           wait_boot() {
             local limit=$(( $(date +%s) + $1 ))
-            adb wait-for-device
             while [ "$(date +%s)" -lt "$limit" ]; do
+              if ! kill -0 "$(cat /tmp/emulator.pid)" 2>/dev/null; then
+                echo "::error::emulator process exited before boot"
+                return 2
+              fi
               if [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; then return 0; fi
               sleep 5
             done
@@ -302,15 +331,24 @@ jobs:
           }
 
           launch "$ACCEL"
-          if ! wait_boot "$PRIMARY"; then
-            echo "::warning::no boot in $PRIMARY s; retrying with -accel off"
-            tail -60 /tmp/emulator.log || true
+          set +e
+          wait_boot "$PRIMARY"
+          RC=$?
+          set -e
+          if [ "$RC" -ne 0 ]; then
+            echo "::warning::boot attempt 1 failed (rc=$RC) after up to $PRIMARY s"
+            dump_state
             stop_emu
             adb start-server >/dev/null 2>&1 || true
+            echo "::warning::retrying with -accel off"
             launch "-accel off"
-            if ! wait_boot "$FALLBACK"; then
-              echo "::error::emulator never booted"
-              tail -80 /tmp/emulator.log || true
+            set +e
+            wait_boot "$FALLBACK"
+            RC=$?
+            set -e
+            if [ "$RC" -ne 0 ]; then
+              echo "::error::emulator never booted (rc=$RC)"
+              dump_state
               exit 1
             fi
             ACCEL="-accel off"
@@ -495,3 +533,30 @@ jobs:
 
           sudo tailscale status || true
           sleep 21600
+
+      - name: The record of the waking is carried out, whatever became of it
+        if: always()
+        run: |
+          {
+            echo "### Emulator log tail"
+            echo '```'
+            tail -400 /tmp/emulator.log 2>/dev/null || echo "no /tmp/emulator.log"
+            echo '```'
+            echo "### accel used: [$(cat /tmp/accel.arg 2>/dev/null || echo default)]"
+            echo "### avdroot notes"
+            echo '```'
+            ls -la /tmp/*.log /tmp/*.txt 2>/dev/null || true
+            adb devices -l 2>/dev/null || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: The record is sealed and sent to the vault
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: emulator-log-${{ github.run_id }}
+          path: |
+            /tmp/emulator.log
+            /tmp/accel.arg
+          if-no-files-found: warn
+          retention-days: 7
