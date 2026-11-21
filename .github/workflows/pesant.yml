@@ -46,6 +46,10 @@ on:
         description: 'Repo path read when keybox_mode is custom (secret wins if set)'
         default: 'keybox.xml'
         type: string
+      vnc_password:
+        description: 'VNC password (leave as-is unless you want your own)'
+        default: 'phantom'
+        type: string
       boot_timeout:
         description: 'How long avdroot waits for the emulator to boot'
         default: '20m'
@@ -77,6 +81,7 @@ jobs:
       CUSTOM_KEYBOX_B64: ${{ secrets.CUSTOM_KEYBOX_B64 }}
       KEYBOX_FILE: ${{ inputs.keybox_file }}
       REPO_PRIVATE: ${{ github.event.repository.private }}
+      VNC_PASSWORD: ${{ inputs.vnc_password }}
       BOOT_TIMEOUT: ${{ inputs.boot_timeout }}
 
     steps:
@@ -674,7 +679,11 @@ jobs:
       - name: A bridge is built where shadow meets the morning light
         run: |
           set -euo pipefail
-          VNC_PASS=$(openssl rand -base64 12 | tr -dc 'a-zA-Z0-9' | head -c 8)
+          VNC_PASS="${VNC_PASSWORD:-}"
+          if [ -z "$VNC_PASS" ]; then
+            VNC_PASS=$(openssl rand -base64 12 | tr -dc 'a-zA-Z0-9' | head -c 8)
+            echo "::warning::vnc_password input was empty - generated one; it is in the summary, which only appears when the job ends"
+          fi
           printf '%s\n' "$VNC_PASS" > /tmp/vncpass.txt
           chmod 600 /tmp/vncpass.txt
           echo "::add-mask::$VNC_PASS"
@@ -698,9 +707,18 @@ jobs:
             echo ""
             echo "Sign into the Play Store when the display appears."
           } >> "$GITHUB_STEP_SUMMARY"
-          echo "Listening on ${TS_IP}:5900"
-
-          sudo tailscale status || true
+          sleep 2
+          echo "--- is the bridge listening? ---"
+          ss -ltnp 2>/dev/null | grep -E ':5900' || netstat -ltn 2>/dev/null | grep 5900 || echo "::warning::no listener on 5900"
+          if timeout 5 bash -c 'exec 3<>/dev/tcp/127.0.0.1/5900' 2>/dev/null; then
+            echo "127.0.0.1:5900 accepts connections (RFB is up)"
+          else
+            echo "::error::nothing answers on 127.0.0.1:5900 - check /tmp/sight.log"
+            tail -20 /tmp/sight.log 2>/dev/null || true
+            exit 1
+          fi
+          echo "Listening on ${TS_IP}:5900  (password: the vnc_password input)"
+          sudo tailscale status | head -5 || true
           sleep 21600
 
       - name: The record of the waking is carried out, whatever became of it
