@@ -514,29 +514,48 @@ jobs:
           echo "--- wrapper smoke test ---"
           ./asroot "id"
 
+          echo "--- where is the magisk binary? ---"
+          MAGISK_BIN=""
+          for cand in /debug_ramdisk/magisk /sbin/magisk /data/adb/magisk/magisk; do
+            if ./asroot "ls $cand 2>/dev/null" | tr -d '\r' | grep -qx "$cand"; then
+              MAGISK_BIN="$cand"; break
+            fi
+          done
+          if [ -z "$MAGISK_BIN" ]; then
+            MAGISK_BIN=$(./asroot "command -v magisk 2>/dev/null" | tr -d '\r' | head -1 || true)
+          fi
+          if [ -z "$MAGISK_BIN" ]; then
+            echo "::error::the magisk binary is on no known path; the ramdisk patch did not take"
+            ./asroot "ls -l /debug_ramdisk /sbin 2>/dev/null | head -30" || true
+            exit 1
+          fi
+          echo "MAGISK_BIN=$MAGISK_BIN"
+          ./asroot "$MAGISK_BIN -v"
+          echo "MAGISK_BIN=$MAGISK_BIN" >> "$GITHUB_ENV"
+
       - name: The hidden switches are found, and the eye is opened
         run: |
           set -euo pipefail
           set +e
-          ./asroot "magisk --sqlite \"INSERT OR REPLACE INTO settings (key,value) VALUES('zygisk',1)\""
+          ./asroot "$MAGISK_BIN --sqlite \"INSERT OR REPLACE INTO settings (key,value) VALUES('zygisk',1)\""
           echo "zygisk setting rc=$?"
-          ./asroot "magisk --denylist disable"; echo "denylist disable rc=$?"
-          ./asroot "magisk --denylist add com.google.android.gms"
-          ./asroot "magisk --denylist add com.google.android.gms com.google.android.gms.unstable"
-          ./asroot "magisk --denylist add com.google.android.gms com.google.android.gms.persistent"
-          ./asroot "magisk --denylist add com.android.vending"
+          ./asroot "$MAGISK_BIN --denylist disable"; echo "denylist disable rc=$?"
+          ./asroot "$MAGISK_BIN --denylist add com.google.android.gms"
+          ./asroot "$MAGISK_BIN --denylist add com.google.android.gms com.google.android.gms.unstable"
+          ./asroot "$MAGISK_BIN --denylist add com.google.android.gms com.google.android.gms.persistent"
+          ./asroot "$MAGISK_BIN --denylist add com.android.vending"
           set -e
           echo "--- settings ---"
-          ./asroot "magisk --sqlite \"SELECT * FROM settings\""
+          ./asroot "$MAGISK_BIN --sqlite \"SELECT * FROM settings\""
           echo "--- denylist ---"
-          ./asroot "magisk --denylist ls"
+          ./asroot "$MAGISK_BIN --denylist ls"
 
       - name: The veils and the borrowed names are laid in their true order
         run: |
           set -euo pipefail
           install_module() {
             adb push "$1" "/data/local/tmp/$1" >/dev/null
-            ./asroot "magisk --install-module /data/local/tmp/$1" | tail -5
+            ./asroot "$MAGISK_BIN --install-module /data/local/tmp/$1" | tail -5
             adb shell rm -f "/data/local/tmp/$1"
           }
 
