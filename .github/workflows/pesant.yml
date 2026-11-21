@@ -8,6 +8,13 @@ on:
         default: '34'
         type: choice
         options: ['31', '33', '34', '35', '36']
+      image_tag:
+        description: 'System image tag (google_apis is debuggable, so adb root and scripted su work)'
+        default: 'google_apis'
+        type: choice
+        options:
+          - 'google_apis'
+          - 'google_apis_playstore'
       magisk_version:
         description: 'Magisk tag (v31.x is incompatible with avdroot: no assets/stub.apk)'
         default: 'v30.7'
@@ -59,7 +66,8 @@ jobs:
       ARCH: x86_64
       AVD_NAME: Phantom_API${{ inputs.api_level }}
       MAGISK_VERSION: ${{ inputs.magisk_version }}
-      SYSIMG: system-images;android-${{ inputs.api_level }};google_apis_playstore;x86_64
+      IMAGE_TAG: ${{ inputs.image_tag }}
+      SYSIMG: system-images;android-${{ inputs.api_level }};${{ inputs.image_tag }};x86_64
       IDENTITY_LAYER: ${{ inputs.identity_layer }}
       TARGET_PACKAGES: ${{ inputs.target_packages }}
       EASYSPOOF_REPO: TOMMASO26175/easySpoof
@@ -103,6 +111,8 @@ jobs:
           sudo rm -rf /var/lib/apt/lists/* 2>/dev/null || true
           echo "--- disk after cleanup ---"
           df -h / /home 2>/dev/null || true
+          echo "--- largest SDK consumers ---"
+          sudo du -sh "$ANDROID_SDK_ROOT"/* 2>/dev/null | sort -rh | head -8 || true
           avail=$(df -m /home | awk 'NR==2{print $4}')
           echo "available on /home: ${avail} MB"
           if [ "${avail:-0}" -lt 14000 ]; then
@@ -165,6 +175,9 @@ jobs:
             --package "$SYSIMG" \
             --device "$DEVICE_ID" \
             --force
+          echo "--- AVD storage ---"
+          sed -n '/hw.ramSize\|disk.dataPartition\|disk.systemPartition/p' \
+            "$HOME/.android/avd/${AVD_NAME}.avd/config.ini" 2>/dev/null || true
           echo "Form sculpted and ready."
 
           if [ ! -f "$HOME/.android/avd/${AVD_NAME}.ini" ]; then
@@ -392,21 +405,72 @@ jobs:
           ACCEL="$(cat /tmp/accel.arg 2>/dev/null || true)"
           echo "reusing accel setting from the boot step: [${ACCEL:-default}]"
           adb devices -l
+
+          echo "--- can this image take adb root? ---"
+          PRODUCTION=0
+          adb root >/tmp/adbroot.txt 2>&1 || true
+          cat /tmp/adbroot.txt || true
+          sleep 3
+          adb wait-for-device || true
+          if [ "$(adb shell id -u 2>/dev/null | tr -d '\r')" != "0" ]; then
+            PRODUCTION=1
+            echo "::warning::this image refuses adb root (production build): $IMAGE_TAG"
+            echo "::warning::avdroot's su policy write needs adb root, so scripted root cannot be granted here"
+            echo "PRODUCTION_IMAGE=1" >> "$GITHUB_ENV"
+          else
+            echo "adb root works on this image - avdroot can grant su by itself"
+            echo "PRODUCTION_IMAGE=0" >> "$GITHUB_ENV"
+          fi
+
+          set +e
           ./avdroot root "$AVD_NAME" \
             --magisk "$PWD/Magisk.apk" \
             --no-install \
             --yes \
             --timeout "$BOOT_TIMEOUT" \
-            --emulator-args "-no-audio -no-boot-anim -no-window -no-metrics -gpu swiftshader_indirect -no-snapshot -wipe-data -partition-size 4096 $ACCEL" \
-            || {
-              echo "::error::avdroot root failed"
-              echo "--- /tmp/emulator.log ---"; tail -80 /tmp/emulator.log || true
-              echo "--- adb devices ---"; adb devices -l || true
-              ./avdroot status "$AVD_NAME" || true
+            --emulator-args "-no-audio -no-boot-anim -no-window -no-metrics -gpu swiftshader_indirect -no-snapshot -wipe-data -partition-size 4096 $ACCEL"
+          ROOT_RC=$?
+          set -e
+
+          if [ "$ROOT_RC" -ne 0 ] && [ "$PRODUCTION" = "1" ]; then
+            echo "::warning::avdroot root could not finish on a production image (this is expected)"
+            echo "--- /tmp/emulator.log ---"; tail -40 /tmp/emulator.log || true
+            ./avdroot status "$AVD_NAME" || true
+            echo "::warning::the ramdisk is already patched; Magisk is running, only the su grant is missing"
+            echo "ROOT_AVAILABLE_BY_POLICY=0" >> "$GITHUB_ENV"
+          elif [ "$ROOT_RC" -ne 0 ]; then
+            echo "::error::avdroot root failed on a debuggable image - that is not expected"
+            echo "--- /tmp/emulator.log ---"; tail -80 /tmp/emulator.log || true
+            adb devices -l || true
+            ./avdroot status "$AVD_NAME" || true
+            exit 1
+          else
+            ./avdroot verify "$AVD_NAME"
+            echo "ROOT_AVAILABLE_BY_POLICY=1" >> "$GITHUB_ENV"
+          fi
+
+          echo "--- what is Magisk, and what is su? ---"
+          adb shell "getprop ro.build.type; getprop ro.debuggable; getprop ro.secure" || true
+          adb shell "ls -l /debug_ramdisk/magisk /sbin/magisk /data/adb/magisk 2>/dev/null" || true
+          adb shell "which su 2>/dev/null; ls -l /system/bin/su /system/xbin/su 2>/dev/null" || true
+
+          if adb shell "su -c id" 2>/dev/null | grep -q 'uid=0'; then
+            echo "root works as a non-root shell through Magisk su"
+            echo "SU_WORKS=1" >> "$GITHUB_ENV"
+          else
+            echo "::warning::su does not answer as a plain shell; checking whether the shell is already root"
+            if [ "$(adb shell id -u 2>/dev/null | tr -d '\r')" = "0" ]; then
+              echo "the shell is uid 0, so Magisk modules install without su"
+              echo "SU_WORKS=1" >> "$GITHUB_ENV"
+            else
+              echo "::error::no path to root on this image: not through su, and the shell is not uid 0"
+              echo "::error::image_tag=google_apis is the setting that gives a rootable, debuggable image"
+              echo "SU_WORKS=0" >> "$GITHUB_ENV"
               exit 1
-            }
-          ./avdroot verify "$AVD_NAME"
-          adb shell su -c id
+            fi
+          fi
+
+          adb shell "id" || true
 
       - name: The hidden switches are found, and the eye is opened
         run: |
@@ -549,9 +613,10 @@ jobs:
             echo "|---|---|"
             echo "| **Address** | \`${TS_IP}:5900\` |"
             echo "| **Password** | \`${VNC_PASS}\` |"
-            echo "| **AVD** | \`${AVD_NAME}\` (API ${ANDROID_API}, google_apis_playstore) |"
+            echo "| **AVD** | \`${AVD_NAME}\` (API ${ANDROID_API}, ${IMAGE_TAG}) |"
             echo "| **Magisk** | \`${MAGISK_VERSION}\` |"
             echo "| **Keybox** | \`${KEYBOX_MODE}\` |"
+            echo "| **Root** | \`policy-granted=${ROOT_AVAILABLE_BY_POLICY:-?}\` \`su-works=${SU_WORKS:-?}\` |"
             echo ""
             echo "Sign into the Play Store when the display appears."
           } >> "$GITHUB_STEP_SUMMARY"
