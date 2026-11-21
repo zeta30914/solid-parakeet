@@ -428,7 +428,7 @@ jobs:
             --no-install \
             --yes \
             --timeout "$BOOT_TIMEOUT" \
-            --emulator-args "-no-audio -no-boot-anim -no-window -no-metrics -gpu swiftshader_indirect -no-snapshot -wipe-data -partition-size 4096 $ACCEL"
+            --emulator-args "-no-audio -no-boot-anim -no-window -no-metrics -gpu swiftshader_indirect -no-snapshot -partition-size 4096 $ACCEL"
           ROOT_RC=$?
           set -e
 
@@ -531,6 +531,16 @@ jobs:
           fi
           echo "MAGISK_BIN=$MAGISK_BIN"
           ./asroot "$MAGISK_BIN -v"
+
+          echo "--- Magisk's environment on the device ---"
+          ./asroot "ls /data/adb/magisk" || true
+          if ! ./asroot "test -f /data/adb/magisk/util_functions.sh && echo present" | tr -d '\r' | grep -qx present; then
+            echo "::error::/data/adb/magisk is missing or incomplete after the restart"
+            echo "::error::this is what 'Incomplete Magisk install' means: --install-module needs it"
+            echo "::error::the restart is wiping userdata, so drop -wipe-data from --emulator-args"
+            exit 1
+          fi
+          echo "Magisk's environment survived the restart."
           echo "MAGISK_BIN=$MAGISK_BIN" >> "$GITHUB_ENV"
 
       - name: The hidden switches are found, and the eye is opened
