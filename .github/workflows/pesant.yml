@@ -1,42 +1,5 @@
 name: A Phantom Device Stirs Behind the Veil
 
-# ─────────────────────────────────────────────────────────────────────────────
-# FIXED VERSION
-#
-# What was broken (and why):
-#   1. exit code 8  → wget returns 8 on HTTP 4xx. Two pinned URLs are dead:
-#        ejfkdev/avdroot     avdroot-linux-amd64   → 404 (real name: avdroot_linux_amd64)
-#        Evokerr/AlwaysStrong /-/releases/vX/downloads/... → 404 (that endpoint
-#                             only works for assets uploaded to the Release page,
-#                             not GitLab "generic packages"; use the API URL)
-#   2. easySpoof          → the repo has ZERO releases/tags, so the "latest" API
-#                            call resolved to null → the whole "relics" step died.
-#   3. devices.xml        → YOUR OWN STUB caused the parse error. An empty
-#                            <d:devices .../> is invalid: the schema requires at
-#                            least one <d:device>, which must contain <d:name>.
-#                            The 404 image itself simply ships no devices.xml, and
-#                            avdmanager is happy without it. Correct handling:
-#                            delete the file if it is missing/empty/unparseable.
-#   4. avdroot patch --no-install → unknown flag; only `root` takes it. Worse,
-#                            `patch` alone does not survive `adb reboot` (the
-#                            emulator reuses the initrd it booted with), so the
-#                            original steps 8 + 9 could never give working su.
-#   5. magisk --denylist add  → the signature is `add PKG [PROC]`. The original
-#                            passed process names as the package (e.g.
-#                            com.google.android.gms.unstable), and it left
-#                            DenyList *enforcement* enabled while Shamiko needs
-#                            it DISABLED. Also: INSERT OR REPLACE the `zygisk`
-#                            row, because on an emulator that row may not exist
-#                            yet and a bare UPDATE silently matches nothing.
-#   6. Module order / reboot chain
-#                            → Shamiko before the default DenyList is enforced,
-#                            and one reboot at the end instead of four.
-#
-# Updated to (as of 2026-11-21):
-#   ubuntu-24.04 · JDK 17 · Magisk v31.1 (stable, 2026-10-25)
-#   AlwaysStrong v1.0.6.1 · DeviceSpoofLab v3.1 · Shamiko v1.2.5 (shamiko-414)
-#   avdroot v0.1.1 · easySpoof built from repo root (no releases published)
-# ─────────────────────────────────────────────────────────────────────────────
 
 on:
   workflow_dispatch:
@@ -50,8 +13,19 @@ on:
         description: 'Magisk tag to patch the ramdisk with'
         default: 'v31.1'
         type: string
+      identity_layer:
+        description: 'Secondary-identifier spoofing layer'
+        default: 'easyspoof'
+        type: choice
+        options:
+          - 'none'
+          - 'easyspoof'
+          - 'devicespooflab'
+      target_packages:
+        description: 'Comma-separated packages easySpoof should spoof'
+        default: 'com.android.vending,com.google.android.gms'
+        type: string
 
-# Only one emulator + Tailscale node at a time.
 concurrency:
   group: phantom-device
   cancel-in-progress: false
@@ -67,8 +41,11 @@ jobs:
       ARCH: x86_64
       AVD_NAME: Phantom_API${{ inputs.api_level }}
       MAGISK_VERSION: ${{ inputs.magisk_version }}
-      # Linux KVM acceleration needs /dev/kvm; GitHub's hosted runners expose it.
       SYSIMG: system-images;android-${{ inputs.api_level }};google_apis_playstore;x86_64
+      IDENTITY_LAYER: ${{ inputs.identity_layer }}
+      TARGET_PACKAGES: ${{ inputs.target_packages }}
+      EASYSPOOF_REPO: TOMMASO26175/easySpoof
+      NDK_VERSION: 26.1.10909125
 
     steps:
       - name: The loom is set, the ancient gears begin to turn
@@ -77,11 +54,12 @@ jobs:
       - name: A slender thread is cast across the hidden sea
         uses: tailscale/github-action@v4
         with:
+          authkey: ${{ secrets.TAILSCALE_AUTH_KEY }}
           oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
           oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
           tags: tag:ci
-          # ...or, if you still use a reusable auth key:
-          # authkey: ${{ secrets.TAILSCALE_AUTH_KEY }}
+          hostname: phantom-gh-${{ github.run_id }}
+          ping: ${{ vars.TS_PING_TARGET }}
 
       - name: A foundation laid in stone to hold the coming weight
         uses: actions/setup-java@v4
@@ -96,13 +74,11 @@ jobs:
             qemu-system-x86 cpu-checker x11vnc xvfb file curl wget jq unzip openssl
           sudo adduser "$USER" kvm || true
           sudo chmod 666 /dev/kvm 2>/dev/null || true
-          # kvm-ok exits non-zero on hosts without nested virt; warn, don't fail.
           sudo kvm-ok || echo "::warning::KVM not available — emulator will fall back to software (very slow)"
 
       - name: The library of ancient thoughts is opened wide
         uses: android-actions/setup-android@v3
 
-      # ── devices.xml: the actual fix ───────────────────────────────────────
       - name: The glass is cast, and the false idols are swept away
         run: |
           sdkmanager --install "$SYSIMG" "platforms;android-$ANDROID_API" >/dev/null
@@ -111,18 +87,6 @@ jobs:
           echo "Image dir: $IMGDIR"
           ls "$IMGDIR" | head -20
 
-          # avdmanager scans EVERY installed image dir for an OPTIONAL devices.xml.
-          # Some cmdline-tools builds treat a malformed one as fatal. The Google
-          # Play x86_64 image ships no devices.xml at all — that is fine.
-          # The previous workflow wrote an empty <d:devices/> stub, which is
-          # INVALID XML against the schema (needs >=1 <d:device> with <d:name>)
-          # and produced exactly:
-          #   cvc-complex-type.2.4.b: The content of element 'd:devices' is not complete
-          # Only keep the file if it parses AND is non-empty.
-          # Keep the file only if it is well-formed AND carries >=1 real
-          # <d:device> that itself contains a <d:name> (what the schema demands).
-          # (One line on purpose: a multi-line python body would need column 0,
-          # which terminates the YAML literal block and breaks the workflow.)
           devices_xml_ok() {
             [ -s "$1" ] || return 1
             python3 -c 'import sys,xml.etree.ElementTree as E; L=lambda t:t.split("}")[-1]; r=E.parse(sys.argv[1]).getroot(); sys.exit(0 if any(L(d.tag)=="device" and any(L(c.tag)=="name" for c in d) for d in r) else 1)' "$1" 2>/dev/null
@@ -139,7 +103,6 @@ jobs:
             echo "No devices.xml shipped with this image — nothing to do."
           fi
 
-          # Clean any half-created AVD from a previous failed attempt.
           avdmanager delete avd -n "$AVD_NAME" >/dev/null 2>&1 || true
           rm -rf "$HOME/.android/avd/${AVD_NAME}.avd" "$HOME/.android/avd/${AVD_NAME}.ini"
 
@@ -150,28 +113,83 @@ jobs:
             --force
           echo "Form sculpted and ready."
 
-          # Fail loudly here rather than 200 lines later.
           emulator -list-avds | grep -qx "$AVD_NAME" \
             || { echo "::error::AVD $AVD_NAME was not created"; exit 1; }
 
-      # ── relics: every URL verified on 2026-11-21 ──────────────────────────
+      - name: A borrowed face is stitched from the outer dark
+        if: inputs.identity_layer == 'easyspoof'
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          echo "::group::install ndk + dex toolchain"
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager --install "ndk;$NDK_VERSION" "platforms;android-34" "build-tools;34.0.0" >/dev/null
+          NDK="$ANDROID_SDK_ROOT/ndk/$NDK_VERSION"
+          [ -x "$NDK/ndk-build" ] || fail "ndk-build missing at $NDK"
+          echo "::endgroup::"
+
+          echo "::group::fetch easySpoof source"
+          curl -fsSL "https://codeload.github.com/$EASYSPOOF_REPO/tar.gz/refs/heads/main" -o es.tar.gz
+          tar xzf es.tar.gz
+          SRC="$(ls -d easySpoof-*/ | head -1)zygisk"
+          [ -f "$SRC/jni/Android.mk" ] || fail "easySpoof source layout changed"
+          echo "::endgroup::"
+
+          echo "::group::ndk-build (x86_64 + arm64-v8a)"
+          cd "$SRC"
+          "$NDK/ndk-build" NDK_PROJECT_PATH="$PWD" \
+            APP_BUILD_SCRIPT="$PWD/jni/Android.mk" \
+            NDK_APPLICATION_MK="$PWD/jni/Application.mk" -j4
+          [ -f libs/x86_64/libeasyspoof.so ] || fail "x86_64 build failed"
+          echo "::endgroup::"
+
+          echo "::group::spoof.dex (javac + d8)"
+          AJAR="$ANDROID_SDK_ROOT/platforms/android-34/android.jar"
+          D8="$ANDROID_SDK_ROOT/build-tools/34.0.0/d8"
+          rm -rf build/dexclasses && mkdir -p build/dexclasses
+          javac -source 8 -target 8 -Xlint:-options -cp "$AJAR" -d build/dexclasses \
+            $(find module/java -name '*.java')
+          "$D8" --min-api 26 --lib "$AJAR" --output module \
+            $(find build/dexclasses -name '*.class')
+          mv -f module/classes.dex module/spoof.dex
+          echo "::endgroup::"
+
+          echo "::group::stage module zip"
+          rm -rf dist && mkdir -p dist/stage/zygisk dist/stage/META-INF/com/google/android
+          cp module/module.prop module/customize.sh module/targets.txt module/profile.conf dist/stage/
+          cp module/META-INF/com/google/android/update-binary \
+             module/META-INF/com/google/android/updater-script \
+             dist/stage/META-INF/com/google/android/
+          cp libs/arm64-v8a/libeasyspoof.so dist/stage/zygisk/arm64-v8a.so
+          cp libs/x86_64/libeasyspoof.so      dist/stage/zygisk/x86_64.so
+          cp module/liblsplant_arm64.so module/liblsplant_x86_64.so module/spoof.dex dist/stage/
+
+          {
+            echo "# EasySpoof Zygisk - generated targets"
+            echo "# one package per line; '*' = all apps"
+            tr ',' '\n' <<< "$TARGET_PACKAGES" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | sed '/^$/d'
+          } > dist/stage/targets.txt
+          echo "targets:"; cat dist/stage/targets.txt
+
+          cd dist/stage
+          zip -qr ../EasySpoof-Zygisk.zip .
+          cd "$GITHUB_WORKSPACE"
+          cp "$SRC/dist/EasySpoof-Zygisk.zip" .
+          [ -f EasySpoof-Zygisk.zip ] || fail "zip did not land in the workspace root"
+          unzip -l EasySpoof-Zygisk.zip | tail -5
+          echo "::endgroup::"
+          echo "EasySpoof-Zygisk.zip built from source."
+
       - name: The relics are gathered from the outer dark
         run: |
           set -euo pipefail
           fail() { echo "::error::$1"; exit 1; }
 
-          # Magisk — official release asset (universal package, all ABIs).
           wget -q --tries=3 "https://github.com/topjohnwu/Magisk/releases/download/${MAGISK_VERSION}/Magisk-${MAGISK_VERSION}.apk" -O Magisk.apk
 
-          # avdroot v0.1.1 — asset is avdroot_linux_amd64 (UNDERSCORES).
-          # The old URL used dashes (avdroot-linux-amd64) and 404'd → wget exit 8.
           wget -q --tries=3 "https://github.com/ejfkdev/avdroot/releases/download/v0.1.1/avdroot_linux_amd64" -O avdroot
           chmod +x avdroot
 
-          # AlwaysStrong v1.0.6.1 — GitLab generic-package URL from the Releases API.
-          # The old "/-/releases/<tag>/downloads/<file>" path only serves assets
-          # attached on the Release page and 404s for package-hosted files.
-          # The plain build (no -inject / -nopif suffix) is the recommended one.
           AS_URL=$(curl -fsSL "https://gitlab.com/api/v4/projects/Evokerr%2FAlwaysStrong/releases/v1.0.6.1" \
             | jq -r '.assets.links[]
                      | select(.name|endswith(".zip"))
@@ -180,36 +198,31 @@ jobs:
           [ -n "$AS_URL" ] || fail "Could not resolve an AlwaysStrong release asset"
           wget -q --tries=3 "$AS_URL" -O AlwaysStrong.zip
 
-          # Shamiko v1.2.5 (tag shamiko-414) — pinned, still the newest build.
           wget -q --tries=3 "https://github.com/LSPosed/LSPosed.github.io/releases/download/shamiko-414/Shamiko-v1.2.5-414-release.zip" -O Shamiko.zip
 
-          # DeviceSpoofLab — resolve latest, but fall back to v3.1 (pinned).
-          DSL_URL=$(curl -fsSL https://api.github.com/repos/yubunus/DeviceSpoofLab-Magisk/releases/latest \
-            | jq -r '[.assets[] | select(.name|endswith(".zip")) | .browser_download_url][0] // empty')
-          DSL_URL=${DSL_URL:-https://github.com/yubunus/DeviceSpoofLab-Magisk/releases/download/v3.1/devicespooflab-v3.1.zip}
-          wget -q --tries=3 "$DSL_URL" -O DeviceSpoofLab.zip
+          if [ "$IDENTITY_LAYER" = "devicespooflab" ]; then
+            DSL_URL=$(curl -fsSL https://api.github.com/repos/yubunus/DeviceSpoofLab-Magisk/releases/latest \
+              | jq -r '[.assets[] | select(.name|endswith(".zip")) | .browser_download_url][0] // empty')
+            DSL_URL=${DSL_URL:-https://github.com/yubunus/DeviceSpoofLab-Magisk/releases/download/v3.1/devicespooflab-v3.1.zip}
+            wget -q --tries=3 "$DSL_URL" -O DeviceSpoofLab.zip
+          fi
 
-          # Validate: real ZIP/APK containers, never HTML error pages.
-          # Do NOT use `unzip -t` as a hard check: Shamiko's module zip stores
-          # entries with Zstandard (zip method 93) and Info-ZIP skips those,
-          # reporting a false failure. Listing the central directory is enough.
-          for f in Magisk.apk AlwaysStrong.zip Shamiko.zip DeviceSpoofLab.zip; do
+          if [ "$IDENTITY_LAYER" = "easyspoof" ]; then
+            [ -f EasySpoof-Zygisk.zip ] || fail "EasySpoof-Zygisk.zip was not built"
+            cp EasySpoof-Zygisk.zip EasySpoof.zip
+          fi
+
+          for f in Magisk.apk AlwaysStrong.zip Shamiko.zip DeviceSpoofLab.zip EasySpoof.zip; do
+            [ -f "$f" ] || continue
             [ -s "$f" ] || fail "$f is empty"
             if file "$f" | grep -qi 'html'; then fail "$f is an HTML error page"; fi
             [ "$(head -c2 "$f")" = "PK" ] || fail "$f is not a ZIP/APK container"
             unzip -lq "$f" >/dev/null 2>&1 || fail "$f has an unreadable central directory"
-            printf '  ok  %-22s %s\n' "$f" "$(du -h "$f" | cut -f1)"
+            printf '  ok  %-22s %s bytes\n' "$f" "$(wc -c < "$f" | tr -d ' ')"
           done
           ./avdroot --help >/dev/null || fail "avdroot binary will not run on this runner"
           echo "All relics confirmed solid."
 
-      # ── root ──────────────────────────────────────────────────────────────
-      # NOTE: use `avdroot root`, not `patch`. `patch` only writes the ramdisk:
-      # a guest "adb reboot" reuses the initrd the emulator loaded at start, so
-      # the patched image is ignored and you get no working `su`. `root` restarts
-      # the emulator as a new process with -no-snapshot, then grants adb su.
-      # NOTE: --no-install is a flag of `root`; passing it to `patch` is rejected
-      # with "unknown flag: --no-install" (nothing ran, but the step still passed).
       - name: The first great seal is broken, binding root to core
         run: |
           ./avdroot root "$AVD_NAME" \
@@ -220,23 +233,13 @@ jobs:
           ./avdroot verify "$AVD_NAME"
           adb shell su -c id
 
-      # ── Zygisk + DenyList, via the CLI Magisk v31.1 actually ships ────────
       - name: The hidden switches are found, and the eye is opened
         run: |
           set -euo pipefail
-          # v31.1 CLI (verified against native/src/core/magisk.rs and deny/cli.cpp):
-          #   magisk --sqlite "SQL"                    -> yes, still there
-          #   magisk --denylist status|enable|disable|add PKG [PROC]|rm|ls
-          # Settings live in table `settings` with keys `zygisk` and `denylist`.
-          # Use INSERT OR REPLACE: on an emulator the zygisk row can be absent.
           adb shell su -c "magisk --sqlite \"INSERT OR REPLACE INTO settings (key,value) VALUES('zygisk',1)\""
 
-          # Shamiko takes over enforcement itself, so Magisk's own enforcement
-          # must be OFF — this is the documented Shamiko requirement.
           adb shell su -c "magisk --denylist disable" || true
 
-          # Targets: package, then the extra process names as second argument.
-          # (Bare `add <process>` is wrong — the CLI wants PKG [PROC].)
           adb shell su -c "magisk --denylist add com.google.android.gms"
           adb shell su -c "magisk --denylist add com.google.android.gms com.google.android.gms.unstable"
           adb shell su -c "magisk --denylist add com.google.android.gms com.google.android.gms.persistent"
@@ -247,11 +250,6 @@ jobs:
           echo "--- denylist ---"
           adb shell su -c "magisk --denylist ls"
 
-      # ── modules: one reboot, correct order ────────────────────────────────
-      # Shamiko MUST be flashed while the DenyList is OFF (that is how it takes
-      # over enforcement). Zygisk-spoofing modules (easySpoof / DeviceSpoofLab)
-      # also need Zygisk on. So: settings → DenyList entries → Shamiko →
-      # integrity → spoofers → ONE reboot at the end.
       - name: The veils and the borrowed names are laid in their true order
         run: |
           set -euo pipefail
@@ -265,14 +263,18 @@ jobs:
 
           if [ -f AlwaysStrong.zip ]; then
             install_module AlwaysStrong.zip
-            # The installer must confirm it supports 64-bit x86 ABI. PlayIntegrityFix
-            # inject-s has no x86 zygisk, hence the plain build above.
             echo "AlwaysStrong flashed (default build, PlayIntegrityFork engine)."
           fi
 
-          # Optional extras — uncomment when you want them.
-          # if [ -f EasySpoof.zip ];      then install_module EasySpoof.zip;      fi
-          # if [ -f DeviceSpoofLab.zip ]; then install_module DeviceSpoofLab.zip; fi
+          if [ -f EasySpoof.zip ]; then
+            install_module EasySpoof.zip
+            echo "EasySpoof flashed (native + Build.* + LSPlant Java hooks)."
+          fi
+
+          if [ -f DeviceSpoofLab.zip ]; then
+            install_module DeviceSpoofLab.zip
+            echo "DeviceSpoofLab flashed; a persona still has to be activated in its WebUI."
+          fi
 
           echo "Resting before the next breath..."
           adb reboot
@@ -284,7 +286,27 @@ jobs:
           adb shell su -c "ls /data/adb/modules/"
           adb shell su -c "cat /data/adb/magisk/util_functions.sh >/dev/null"; echo "magisk env ok"
 
-      # ── Boot the window into the other side ───────────────────────────────
+          if [ -f AlwaysStrong.zip ]; then
+            adb shell su -c "sh /data/adb/modules/tricky_store/action.sh" || true
+            sleep 20
+            adb shell su -c "cat /data/adb/tricky_store/target.txt" || true
+            adb shell su -c "ls -l /data/adb/tricky_store/keybox.xml" || true
+          fi
+
+          if [ -f EasySpoof.zip ]; then
+            ES_DIR=/data/adb/modules/easyspoof_zygisk
+            adb shell su -c "cat $ES_DIR/targets.txt" || true
+            if [ -f AlwaysStrong.zip ]; then
+              tr ',' '\n' <<< "$TARGET_PACKAGES" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | sed '/^$/d' | while read -r p; do
+                adb shell su -c "echo -e '$p\toff' >> /data/adb/tricky_store/alwaysstrong/apps.map" || true
+              done
+              adb shell su -c "sh /data/adb/modules/tricky_store/action.sh" || true
+              adb shell su -c "cat /data/adb/tricky_store/target.txt" || true
+            fi
+          fi
+
+          adb shell su -c "getprop ro.product.model; getprop ro.product.brand; getprop ro.build.fingerprint" || true
+
       - name: A bridge is built where shadow meets the morning light
         run: |
           set -euo pipefail
@@ -293,8 +315,6 @@ jobs:
           chmod 600 /tmp/vncpass.txt
           echo "::add-mask::$VNC_PASS"
 
-          # x11vnc attach the running Xvfb display (avdroot starts one when the
-          # window is not disabled). Start a display only if none is up.
           pgrep -x Xvfb >/dev/null || { Xvfb :1 -screen 0 1080x1920x24 & sleep 2; }
           DISPLAY=:1 x11vnc -display :1 -passwdfile /tmp/vncpass.txt \
             -rfbport 5900 -forever -shared -bg -o /tmp/sight.log
