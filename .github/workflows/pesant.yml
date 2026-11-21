@@ -617,49 +617,28 @@ jobs:
           echo "Phonesky.apk: $(wc -c < /tmp/psx/Phonesky.apk) bytes"
           unzip -l /tmp/psx/Phonesky.apk | tail -3
 
-          echo "--- making the system partitions writable ---"
-          adb root >/dev/null 2>&1 || true
-          sleep 3
-          adb wait-for-device || true
-          adb remount || { echo "::error::adb remount failed - the emulator needs -writable-system"; exit 1; }
-          echo "remount prepared the overlay; it only takes effect after a reboot"
-          adb reboot || true
-          sleep 10
-          adb wait-for-device || true
-          for _ in $(seq 1 60); do
-            [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ] && break
-            sleep 5
-          done
-          adb root >/dev/null 2>&1 || true
-          sleep 3
-          adb wait-for-device || true
-          ./asroot "mount | grep -E ' /(system|product) '" || true
+          echo "--- installing it systemlessly, as a Magisk module ---"
+          MOD=/data/adb/modules/playstore
+          adb push /tmp/psx/Phonesky.apk /data/local/tmp/Phonesky.apk
+          ./asroot "rm -rf $MOD; mkdir -p $MOD/system/priv-app/Phonesky $MOD/system/etc/permissions"
+          ./asroot "cp /data/local/tmp/Phonesky.apk $MOD/system/priv-app/Phonesky/Phonesky.apk"
+          adb shell rm -f /data/local/tmp/Phonesky.apk
 
-          TARGET=/product/priv-app/Phonesky
-          if ! ./asroot "mkdir -p $TARGET && echo ok" 2>/dev/null | tr -d '\r' | grep -q ok; then
-            echo "::warning::$TARGET is not writable, trying /system"
-            TARGET=/system/priv-app/Phonesky
-            if ! ./asroot "mkdir -p $TARGET && echo ok" 2>/dev/null | tr -d '\r' | grep -q ok; then
-              echo "::error::neither /product nor /system became writable after the remount reboot"
-              ./asroot "mount | grep -E ' /(system|product) '" || true
-              exit 1
-            fi
-          fi
-          echo "installing into $TARGET"
-          adb push /tmp/psx/Phonesky.apk "$TARGET/Phonesky.apk"
-          ./asroot "chown 0:0 $TARGET/Phonesky.apk; chmod 644 $TARGET/Phonesky.apk; restorecon -R $TARGET"
-
-          for x in /tmp/psx/privapp-permissions-google*.xml; do
+          for x in /tmp/psx/privapp-permissions-*.xml; do
             [ -f "$x" ] || continue
             name=$(basename "$x")
-            if ./asroot "test -f /system/etc/permissions/$name && echo yes" | tr -d '\r' | grep -qx yes; then
-              echo "$name already present"
-            else
-              adb push "$x" "/system/etc/permissions/$name"
-              ./asroot "chown 0:0 /system/etc/permissions/$name; chmod 644 /system/etc/permissions/$name; restorecon /system/etc/permissions/$name"
-              echo "installed $name"
-            fi
+            adb push "$x" "/data/local/tmp/$name" >/dev/null
+            ./asroot "cp /data/local/tmp/$name $MOD/system/etc/permissions/$name"
+            adb shell rm -f "/data/local/tmp/$name"
+            echo "carried $name into the module"
           done
+
+          ./asroot "printf 'id=playstore\nname=Play Store (carried in)\nversion=1.0\nversionCode=1\nauthor=phantom\n' > $MOD/module.prop"
+          ./asroot "chown -R 0:0 $MOD"
+          ./asroot "chmod 755 $MOD; chmod 755 $MOD/system $MOD/system/priv-app; chmod 644 $MOD/module.prop"
+          ./asroot "find $MOD -type d -exec chmod 755 {} +; find $MOD -type f -name '*.xml' -exec chmod 644 {} +; find $MOD -name '*.apk' -exec chmod 644 {} +"
+          ./asroot "restorecon -R $MOD" || true
+          ./asroot "ls -lR $MOD | head -20"
 
           echo "--- restarting Android so the package is scanned ---"
           adb reboot || true
@@ -670,6 +649,7 @@ jobs:
             sleep 5
           done
 
+          echo "module present: $(./asroot "ls /data/adb/modules/" | tr -d '\r' | tr '\n' ' ')"
           if adb shell pm list packages 2>/dev/null | tr -d '\r' | grep -qx 'package:com.android.vending'; then
             echo "Play Store installed: com.android.vending"
             adb shell dumpsys package com.android.vending | grep -m2 -E 'versionName|codePath' || true
