@@ -133,7 +133,7 @@ jobs:
             qemu-system-x86 cpu-checker x11vnc xvfb x11-utils xdotool ffmpeg \
             xfce4 xfce4-terminal xfce4-taskmanager dbus-x11 htop neofetch \
             fonts-dejavu adwaita-icon-theme \
-            file curl wget jq unzip openssl aapt android-sdk-libsparse-utils e2fsprogs \
+            file curl wget jq unzip zip openssl aapt android-sdk-libsparse-utils e2fsprogs \
             libpulse0 libx11-6 libxcb1 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 \
             libxcb-randr0 libxcb-render-util0 libxcb-shape0 libxcb-xfixes0 \
             libxcb-xinerama0 libxcb-xkb1 libxkbcommon0 libxkbcommon-x11-0 \
@@ -592,65 +592,14 @@ jobs:
           if [ -n "$MG" ]; then
             echo "--- building a module that completes Magisk's environment ---"
             rm -rf /tmp/envmod; mkdir -p /tmp/envmod/env /tmp/envmod/chromeos
-            python3 - <<'PYENV'
-          import os, shutil, sys, zipfile
-          apk = os.environ['GITHUB_WORKSPACE'] + '/Magisk.apk'
-          out = '/tmp/envmod/env'
-          with zipfile.ZipFile(apk) as z:
-          names = z.namelist()
-          libdir = 'lib/x86_64/'
-          got = 0
-          for n in names:
-          if not (n.startswith(libdir) and n.endswith('.so')):
-          continue
-          base = n[len(libdir):-3]
-          if not base.startswith('lib') or len(base) <= 3:
-          continue
-          # Magisk strips both halves of lib*.so; keeping either leaves a file that
-          # exists, passes a name check, and still cannot run.
-          with z.open(n) as f, open(os.path.join(out, base[3:]), 'wb') as g:
-          shutil.copyfileobj(f, g)
-          got += 1
-          for a in ('util_functions.sh', 'boot_patch.sh', 'addon.d.sh', 'stub.apk'):
-          with z.open('assets/' + a) as f, open(os.path.join(out, a), 'wb') as g:
-          shutil.copyfileobj(f, g)
-          for c in ('futility', 'kernel_data_key.vbprivk', 'kernel.keyblock'):
-          try:
-          with z.open('assets/chromeos/' + c) as f, open('/tmp/envmod/chromeos/' + c, 'wb') as g:
-          shutil.copyfileobj(f, g)
-          except KeyError:
-          pass
-          print('environment files: %d binaries + 4 assets' % got)
-          if got == 0:
-          sys.exit(1)
-          PYENV
-            cat > /tmp/envmod/module.prop <<'PROP'
-          id=phantomenv
-          name=Phantom Magisk Environment
-          version=1.0
-          versionCode=1
-          author=phantom
-          description=Unpacks the manager's runtime files into /data/adb/magisk, which is what the app would do if it could get root on a production build.
-          PROP
-              cat > /tmp/envmod/customize.sh <<'CUST'
-          ui_print "- Completing Magisk's environment"
-          mkdir -p /data/adb/magisk
-          cp -af "$MODPATH"/env/. /data/adb/magisk/
-          mkdir -p /data/adb/magisk/chromeos
-          cp -af "$MODPATH"/chromeos/. /data/adb/magisk/chromeos/ 2>/dev/null || true
-          find /data/adb/magisk -type d -exec chmod 0755 {} +
-          find /data/adb/magisk -type f -exec chmod 0755 {} +
-          chown -R 0:0 /data/adb/magisk
-          rm -rf "$MODPATH"/env "$MODPATH"/chromeos
-          # Let the adb shell use su without a prompt: policy 2 is allow, uid 2000 is shell.
-          for M in /debug_ramdisk/magisk /data/adb/magisk/magisk; do
-          [ -x "$M" ] || continue
-          "$M" --sqlite "INSERT OR REPLACE INTO policies (uid,process,package_name,policy,until,logging,notification) VALUES (2000,'su','com.android.shell',2,0,1,1)" \
-          && ui_print "- su is granted to the adb shell"
-          break
-          done
-          CUST
-              # Install it: the module manager is the same daemon that is already running.
+            # The three files the module needs travel as base64: nested heredocs
+            # inside a run block lose their indentation, and a python script with
+            # a broken indent fails in the least informative way possible.
+            echo aW1wb3J0IG9zLCBzaHV0aWwsIHN5cywgemlwZmlsZQphcGsgPSBvcy5lbnZpcm9uWydHSVRIVUJfV09SS1NQQUNFJ10gKyAnL01hZ2lzay5hcGsnCm91dCA9ICcvdG1wL2Vudm1vZC9lbnYnCndpdGggemlwZmlsZS5aaXBGaWxlKGFwaykgYXMgejoKICAgIGxpYmRpciA9ICdsaWIveDg2XzY0LycKICAgIGdvdCA9IDAKICAgIGZvciBuIGluIHoubmFtZWxpc3QoKToKICAgICAgICBpZiBub3QgKG4uc3RhcnRzd2l0aChsaWJkaXIpIGFuZCBuLmVuZHN3aXRoKCcuc28nKSk6CiAgICAgICAgICAgIGNvbnRpbnVlCiAgICAgICAgYmFzZSA9IG5bbGVuKGxpYmRpcik6LTNdCiAgICAgICAgaWYgbm90IGJhc2Uuc3RhcnRzd2l0aCgnbGliJykgb3IgbGVuKGJhc2UpIDw9IDM6CiAgICAgICAgICAgIGNvbnRpbnVlCiAgICAgICAgIyBNYWdpc2sgc3RyaXBzIGJvdGggaGFsdmVzIG9mIGxpYiouc287IGtlZXBpbmcgZWl0aGVyIGxlYXZlcyBhIGZpbGUgdGhhdAogICAgICAgICMgZXhpc3RzLCBwYXNzZXMgYSBuYW1lIGNoZWNrLCBhbmQgc3RpbGwgY2Fubm90IHJ1bi4KICAgICAgICB3aXRoIHoub3BlbihuKSBhcyBmLCBvcGVuKG9zLnBhdGguam9pbihvdXQsIGJhc2VbMzpdKSwgJ3diJykgYXMgZzoKICAgICAgICAgICAgc2h1dGlsLmNvcHlmaWxlb2JqKGYsIGcpCiAgICAgICAgZ290ICs9IDEKICAgIGZvciBhIGluICgndXRpbF9mdW5jdGlvbnMuc2gnLCAnYm9vdF9wYXRjaC5zaCcsICdhZGRvbi5kLnNoJywgJ3N0dWIuYXBrJyk6CiAgICAgICAgd2l0aCB6Lm9wZW4oJ2Fzc2V0cy8nICsgYSkgYXMgZiwgb3Blbihvcy5wYXRoLmpvaW4ob3V0LCBhKSwgJ3diJykgYXMgZzoKICAgICAgICAgICAgc2h1dGlsLmNvcHlmaWxlb2JqKGYsIGcpCiAgICBmb3IgYyBpbiAoJ2Z1dGlsaXR5JywgJ2tlcm5lbF9kYXRhX2tleS52YnByaXZrJywgJ2tlcm5lbC5rZXlibG9jaycpOgogICAgICAgIHRyeToKICAgICAgICAgICAgd2l0aCB6Lm9wZW4oJ2Fzc2V0cy9jaHJvbWVvcy8nICsgYykgYXMgZiwgb3BlbignL3RtcC9lbnZtb2QvY2hyb21lb3MvJyArIGMsICd3YicpIGFzIGc6CiAgICAgICAgICAgICAgICBzaHV0aWwuY29weWZpbGVvYmooZiwgZykKICAgICAgICBleGNlcHQgS2V5RXJyb3I6CiAgICAgICAgICAgIHBhc3MKcHJpbnQoJ2Vudmlyb25tZW50IGZpbGVzOiAlZCBiaW5hcmllcyArIDQgYXNzZXRzJyAlIGdvdCkKc3lzLmV4aXQoMCBpZiBnb3QgZWxzZSAxKQo= | base64 -d > /tmp/mkenv.py
+            echo dWlfcHJpbnQgIi0gQ29tcGxldGluZyBNYWdpc2sncyBlbnZpcm9ubWVudCIKbWtkaXIgLXAgL2RhdGEvYWRiL21hZ2lzawpjcCAtYWYgIiRNT0RQQVRIIi9lbnYvLiAvZGF0YS9hZGIvbWFnaXNrLwpta2RpciAtcCAvZGF0YS9hZGIvbWFnaXNrL2Nocm9tZW9zCmNwIC1hZiAiJE1PRFBBVEgiL2Nocm9tZW9zLy4gL2RhdGEvYWRiL21hZ2lzay9jaHJvbWVvcy8gMj4vZGV2L251bGwgfHwgdHJ1ZQpmaW5kIC9kYXRhL2FkYi9tYWdpc2sgLXR5cGUgZCAtZXhlYyBjaG1vZCAwNzU1IHt9ICsKZmluZCAvZGF0YS9hZGIvbWFnaXNrIC10eXBlIGYgLWV4ZWMgY2htb2QgMDc1NSB7fSArCmNob3duIC1SIDA6MCAvZGF0YS9hZGIvbWFnaXNrCnJtIC1yZiAiJE1PRFBBVEgiL2VudiAiJE1PRFBBVEgiL2Nocm9tZW9zCiMgTGV0IHRoZSBhZGIgc2hlbGwgdXNlIHN1IHdpdGhvdXQgYSBwcm9tcHQ6IHBvbGljeSAyIGlzIGFsbG93LCB1aWQgMjAwMCBpcyBzaGVsbC4KZm9yIE0gaW4gL2RlYnVnX3JhbWRpc2svbWFnaXNrIC9kYXRhL2FkYi9tYWdpc2svbWFnaXNrIC9zYmluL21hZ2lzazsgZG8KICBbIC14ICIkTSIgXSB8fCBjb250aW51ZQogICIkTSIgLS1zcWxpdGUgIklOU0VSVCBPUiBSRVBMQUNFIElOVE8gcG9saWNpZXMgKHVpZCxwcm9jZXNzLHBhY2thZ2VfbmFtZSxwb2xpY3ksdW50aWwsbG9nZ2luZyxub3RpZmljYXRpb24pIFZBTFVFUyAoMjAwMCwnc3UnLCdjb20uYW5kcm9pZC5zaGVsbCcsMiwwLDEsMSkiCiAgdWlfcHJpbnQgIi0gc3UgcG9saWN5IHdyaXR0ZW4gZm9yIHRoZSBhZGIgc2hlbGwiCiAgYnJlYWsKZG9uZQo= | base64 -d > /tmp/envmod/customize.sh
+            echo aWQ9cGhhbnRvbWVudgpuYW1lPVBoYW50b20gTWFnaXNrIEVudmlyb25tZW50CnZlcnNpb249MS4wCnZlcnNpb25Db2RlPTEKYXV0aG9yPXBoYW50b20KZGVzY3JpcHRpb249VW5wYWNrcyB0aGUgbWFuYWdlcidzIHJ1bnRpbWUgZmlsZXMgaW50byAvZGF0YS9hZGIvbWFnaXNrLCB3aGljaCBpcyB3aGF0IHRoZSBhcHAgd291bGQgZG8gaWYgaXQgY291bGQgZ2V0IHJvb3Qgb24gYSBwcm9kdWN0aW9uIGJ1aWxkLgo= | base64 -d > /tmp/envmod/module.prop
+            python3 /tmp/mkenv.py || { echo "::warning::could not build the environment payload"; false; }
+            chmod 0755 /tmp/envmod/customize.sh
             ( cd /tmp/envmod && zip -qr "$GITHUB_WORKSPACE/phantomenv.zip" . )
             adb push "$GITHUB_WORKSPACE/phantomenv.zip" /data/local/tmp/phantomenv.zip >/dev/null 2>&1 || true
             echo "--- installing the environment module ---"
@@ -669,7 +618,15 @@ jobs:
             done
             sleep 20
             adb shell "ls /data/adb/magisk 2>&1 | head -12" || true
-            adb shell "test -f /data/adb/magisk/util_functions.sh && echo env-present" | tr -d '\r' || true
+            if adb shell "test -f /data/adb/magisk/util_functions.sh && echo present" 2>/dev/null | tr -d '\r' | grep -qx present; then
+              echo "Magisk's environment is complete"
+            else
+              echo "::warning::the module did not leave an environment behind"
+              adb shell "ls -la /data/adb/modules/ 2>&1 | head" || true
+              adb shell "cat /data/adb/modules/phantomenv/install.log 2>&1 | tail -20" || true
+            fi
+            echo "--- and does su answer now? ---"
+            adb shell "su -c id" 2>&1 | tr -d '\r' | head -2 || true
             adb shell "ls -l /debug_ramdisk | head -12" || true
           fi
           # The app hides itself behind a repackaged name, so match loosely and never
