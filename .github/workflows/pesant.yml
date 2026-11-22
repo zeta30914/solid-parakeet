@@ -236,34 +236,20 @@ jobs:
           [ -f "$RAMDISK" ] || { echo "::error::$RAMDISK is missing - there is nothing to patch"; ls "$IMGDIR"; exit 1; }
           [ -f "$RAMDISK.stock" ] || cp -f "$RAMDISK" "$RAMDISK.stock"
 
-          echo "--- a private HOME for the staged AVD, so the real one is untouched ---"
-          RUNDIR=/tmp/stagerun
-          rm -rf "$RUNDIR"; mkdir -p "$RUNDIR/.android/avd"
-          # avdroot and the emulator find the SDK through HOME. Alias the pieces into it
-          # rather than copying 2 GB of system image.
-          for d in sdk cmdline-tools platform-tools emulator tools .android; do
-            if [ -e "$HOME/$d" ] && [ ! -e "$RUNDIR/$d" ]; then ln -sfn "$HOME/$d" "$RUNDIR/$d"; fi
-          done
-          if [ "$ANDROID_SDK_ROOT" != "$HOME/sdk" ] && [ "$ANDROID_SDK_ROOT" != "$HOME/Android/Sdk" ]; then
-            ln -sfn "$ANDROID_SDK_ROOT" "$RUNDIR/sdk"
-          fi
-          mkdir -p "$RUNDIR/.android"
-          cp -f "$HOME/.android/adbkey" "$HOME/.android/adbkey.pub" "$RUNDIR/.android/" 2>/dev/null || true
-          ls -la "$RUNDIR" | head -15
-
-          echo "--- creating the staged AVD on top of the playstore image ---"
-          set +e
-          printf 'no\n' | HOME="$RUNDIR" avdmanager create avd -n PlayStage --package "$PSI" --device "$DEVICE_ID" --force >/tmp/stage-create.log 2>&1
-          RC=$?
-          set -e
-          tail -5 /tmp/stage-create.log || true
-          CFG="$RUNDIR/.android/avd/PlayStage.avd/config.ini"
-          if [ ! -f "$CFG" ]; then
-            echo "::error::the staged AVD was not created (rc=$RC)"; ls -la "$RUNDIR/.android/avd" || true; exit 1
-          fi
-          echo "--- dropping the one line that makes avdroot refuse it ---"
-          sed -i '/PlayStore.enabled/d' "$CFG"
-          grep -n 'image.sysdir\|PlayStore\|tag.id' "$CFG" || true
+          echo "--- a staged AVD definition, copied from the real one ---"
+          # avdmanager will not create a second AVD here: it insists on loading
+          # devices.xml out of the image directory, and the playstore image ships
+          # without one, so every create fails with "Could not load devices".
+          # An AVD definition is only two files, so copy the one that already
+          # exists and give the copy the line avdroot objects to removed.
+          STAGE=/tmp/stageavd
+          rm -rf "$STAGE"; mkdir -p "$STAGE/PlayStage.avd"
+          cp -f "$HOME/.android/avd/${AVD_NAME}.avd/config.ini" "$STAGE/PlayStage.avd/config.ini" \
+            || { echo "::error::no AVD config at $HOME/.android/avd/${AVD_NAME}.avd"; ls -la "$HOME/.android/avd"; exit 1; }
+          sed -i '/PlayStore.enabled/d' "$STAGE/PlayStage.avd/config.ini"
+          printf 'avd.ini.encoding=UTF-8\npath=%s/PlayStage.avd\ntarget=android-%s\n' "$STAGE" "$ANDROID_API" > "$STAGE/PlayStage.ini"
+          echo "staged AVD at $STAGE, on this image:"
+          grep -n 'image.sysdir\|tag.id\|PlayStore' "$STAGE/PlayStage.avd/config.ini" || true
 
           # The patch needs the installer, and the relics step that fetches it comes
           # later in the job, so take it here if it is not already on disk.
@@ -281,13 +267,13 @@ jobs:
           fi
 
           echo "--- avdroot, as it sees the staged AVD ---"
-          HOME="$RUNDIR" ./avdroot list || true
-          HOME="$RUNDIR" ./avdroot status PlayStage || true
+          ./avdroot list --avd-home "$STAGE" --sdk "$ANDROID_SDK_ROOT" || true
+          ./avdroot status PlayStage --avd-home "$STAGE" --sdk "$ANDROID_SDK_ROOT" || true
 
           echo "--- patching the ramdisk, host side, no adb ---"
           PATCHED=0
           set +e
-          HOME="$RUNDIR" ./avdroot patch PlayStage --magisk "$PWD/Magisk.apk" --yes --no-adb --no-download > /tmp/avdroot-patch.log 2>&1
+          ./avdroot patch PlayStage --avd-home "$STAGE" --sdk "$ANDROID_SDK_ROOT" --magisk "$PWD/Magisk.apk" --yes --no-adb --no-download > /tmp/avdroot-patch.log 2>&1
           RC=$?
           set -e
           tail -40 /tmp/avdroot-patch.log || true
@@ -298,7 +284,8 @@ jobs:
             echo "::warning::host-only patch exited $RC or left the ramdisk unchanged"
             echo "--- trying the full route on the staged AVD, which boots it once ---"
             set +e
-            HOME="$RUNDIR" ./avdroot root PlayStage --magisk "$PWD/Magisk.apk" --yes --no-install --no-download \
+            ANDROID_AVD_HOME="$STAGE" ./avdroot root PlayStage --avd-home "$STAGE" --sdk "$ANDROID_SDK_ROOT" \
+            --magisk "$PWD/Magisk.apk" --yes --no-install --no-download \
               --timeout 20m --preinit /dev/block/sda \
               --emulator-args "-no-audio -no-boot-anim -no-window -no-metrics -gpu swiftshader_indirect -no-snapshot -partition-size 4096" \
               > /tmp/avdroot-stage.log 2>&1
@@ -329,7 +316,7 @@ jobs:
           ls -la "$GITHUB_WORKSPACE"/*.img* 2>/dev/null || true
 
           echo "--- leaving the playstore image installed: it is the AVD now ---"
-          rm -rf "$RUNDIR"
+          rm -rf "$STAGE"
           df -h /home | tail -1
           echo "STORE_VIA=image" >> "$GITHUB_ENV"
 
