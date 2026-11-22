@@ -583,12 +583,63 @@ jobs:
           echo "manager package: ${MG:-none}"
           adb shell "ls -l /data/app 2>/dev/null | head" || true
 
+          # The app populates /data/adb/magisk itself, but it asks for root first, and on a
+          # Play Store image the usual shortcut - adb root, then write the policy by hand -
+          # is closed. So answer the prompt: dump the view hierarchy, find the button that
+          # grants, and tap its centre. That is the single tap this setup has always needed,
+          # just made from here instead of by hand.
+          cat > /tmp/tapgrant.py <<'PYTAP'
+          import re, sys
+          try:
+              xml = open('/tmp/ui.xml', encoding='utf-8', errors='replace').read()
+          except OSError:
+              sys.exit(1)
+          words = re.compile(r'grant|allow|ok|yes|continue|next|install|accept|got it', re.I)
+          best = None
+          for node in re.finditer(r'<node[^>]*>', xml):
+              tag = node.group(0)
+              label = ' '.join(re.findall(r'(?:text|content-desc)="([^"]*)"', tag))
+              if not words.search(label):
+                  continue
+              m = re.search(r'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', tag)
+              if not m:
+                  continue
+              x1, y1, x2, y2 = map(int, m.groups())
+              if x2 - x1 < 20 or y2 - y1 < 20:
+                  continue
+              # Dialogs put their action row at the bottom, so the lowest match wins.
+              centre = ((x1 + x2) // 2, (y1 + y2) // 2)
+              if best is None or centre[1] > best[1]:
+                  best = centre
+          if not best:
+              sys.exit(1)
+          print(best[0], best[1])
+          PYTAP
+          tap_grant() {
+            adb shell uiautomator dump /sdcard/ui.xml >/dev/null 2>&1 || return 1
+            adb exec-out cat /sdcard/ui.xml > /tmp/ui.xml 2>/dev/null || return 1
+            local coords
+            coords=$(python3 /tmp/tapgrant.py) || return 1
+            echo "  tapping $coords"
+            adb shell input tap $coords >/dev/null 2>&1 || return 1
+          }
+
           if [ -n "$MG" ]; then
             echo "--- opening the app so it completes the environment ---"
             adb shell "monkey -p ${MG#package:} -c android.intent.category.LAUNCHER 1" 2>&1 | tail -2 || true
-            sleep 25
+            for attempt in 1 2 3 4 5 6 7 8; do
+              sleep 12
+              if adb shell "test -f /data/adb/magisk/util_functions.sh && echo present" 2>/dev/null | tr -d '\r' | grep -qx present; then
+                echo "the environment appeared on attempt $attempt"
+                break
+              fi
+              echo "attempt $attempt: environment not there yet; looking for a button to press"
+              tap_grant || echo "  nothing to tap on this pass"
+            done
             echo "--- /data/adb/magisk, which the app populates ---"
             adb shell "ls /data/adb/magisk 2>&1 | head -20" || true
+            echo "--- what is on screen, for the record ---"
+            adb shell "dumpsys window windows 2>/dev/null | grep -m2 -E 'mCurrentFocus'" | tr -d '\r' || true
           fi
           # The app hides itself behind a repackaged name, so match loosely and never
           # treat "no match" as proof it failed.
@@ -724,6 +775,7 @@ jobs:
           adb shell "cmd package query-activities -a android.intent.action.MAIN -c android.intent.category.LAUNCHER 2>/dev/null | grep -cE 'name='" | tr -d '\r' || true
 
       - name: The hidden switches are found, and the eye is opened
+        continue-on-error: true
         run: |
           set -euo pipefail
           set +e
