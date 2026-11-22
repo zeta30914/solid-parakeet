@@ -251,8 +251,15 @@ jobs:
           echo "staged AVD at $STAGE, on this image:"
           grep -n 'image.sysdir\|tag.id\|PlayStore' "$STAGE/PlayStage.avd/config.ini" || true
 
-          # The patch needs the installer, and the relics step that fetches it comes
-          # later in the job, so take it here if it is not already on disk.
+          # Both the tool and the installer are fetched by the relics step, which
+          # now comes after this one, so get them here if they are not on disk.
+          if [ ! -x "$PWD/avdroot" ]; then
+            echo "--- fetching avdroot ---"
+            wget -q --tries=3 "https://github.com/ejfkdev/avdroot/releases/download/v0.1.1/avdroot_linux_amd64" -O avdroot && chmod +x avdroot \
+              || { echo "::error::avdroot download failed"; exit 1; }
+          fi
+          ./avdroot --help >/dev/null || { echo "::error::avdroot will not run on this runner"; exit 1; }
+          # The patch needs the installer too.
           if [ ! -s "$PWD/Magisk.apk" ]; then
             echo "--- fetching Magisk $MAGISK_VERSION for the patch ---"
             wget -q --tries=3 "https://github.com/topjohnwu/Magisk/releases/download/${MAGISK_VERSION}/Magisk-${MAGISK_VERSION}.apk" -O Magisk.apk || true
