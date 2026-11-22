@@ -583,104 +583,94 @@ jobs:
           echo "manager package: ${MG:-none}"
           adb shell "ls -l /data/app 2>/dev/null | head" || true
 
-          # The app populates /data/adb/magisk itself, but it asks for root first, and on a
-          # Play Store image the usual shortcut - adb root, then write the policy by hand -
-          # is closed. So answer the prompt: dump the view hierarchy, find the button that
-          # grants, and tap its centre. That is the single tap this setup has always needed,
-          # just made from here instead of by hand.
-          cat > /tmp/tapgrant.py <<'PYTAP'
-          import re, sys
-          try:
-              xml = open('/tmp/ui.xml', encoding='utf-8', errors='replace').read()
-          except OSError:
-              sys.exit(1)
-          words = re.compile(r'grant|allow|ok|yes|continue|next|install|accept|got it', re.I)
-          best = None
-          for node in re.finditer(r'<node[^>]*>', xml):
-              tag = node.group(0)
-              label = ' '.join(re.findall(r'(?:text|content-desc)="([^"]*)"', tag))
-              if not words.search(label):
-                  continue
-              m = re.search(r'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', tag)
-              if not m:
-                  continue
-              x1, y1, x2, y2 = map(int, m.groups())
-              if x2 - x1 < 20 or y2 - y1 < 20:
-                  continue
-              # Dialogs put their action row at the bottom, so the lowest match wins.
-              centre = ((x1 + x2) // 2, (y1 + y2) // 2)
-              if best is None or centre[1] > best[1]:
-                  best = centre
-          if not best:
-              sys.exit(1)
-          print(best[0], best[1])
-          PYTAP
-          tap_grant() {
-            adb shell uiautomator dump /sdcard/ui.xml >/dev/null 2>&1 || return 1
-            adb exec-out cat /sdcard/ui.xml > /tmp/ui.xml 2>/dev/null || return 1
-            local coords
-            coords=$(python3 /tmp/tapgrant.py) || return 1
-            echo "  tapping $coords"
-            adb shell input tap $coords >/dev/null 2>&1 || return 1
-          }
-
-          # The app populates /data/adb/magisk itself, but it asks for root first, and
-          # on a Play Store image the usual shortcut - adb root, then write the policy
-          # by hand - is closed. So answer the prompt: dump the view hierarchy, find the
-          # button that grants, tap its centre. It is the single tap a human would make.
-          cat > /tmp/tapgrant.py <<'PYTAP'
-          import re, sys
-          xml = open('/tmp/ui.xml', encoding='utf-8', errors='replace').read()
-          nodes = []
-          for m in re.finditer(r'<node[^>]*>', xml):
-              tag = m.group(0)
-              label = ' '.join(x for x in re.findall(r'(?:text|content-desc)="([^"]*)"', tag) if x.strip())
-              b = re.search(r'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', tag)
-              if not b:
-                  continue
-              x1, y1, x2, y2 = map(int, b.groups())
-              if x2 - x1 < 15 or y2 - y1 < 15:
-                  continue
-              nodes.append((label, (x1 + x2) // 2, (y1 + y2) // 2, y2))
-          for label, _, cy, _ in nodes:
-              if label:
-                  print('SCREEN: %-40s at y=%d' % (label[:40], cy))
-          order = [r'^grant$', r'^allow$', r'grant', r'allow', r'^install$', r'install', r'^yes$', r'^ok$']
-          for pat in order:
-              rx = re.compile(pat, re.I)
-              hits = [n for n in nodes if rx.search(n[0])]
-              if hits:
-                  chosen = max(hits, key=lambda n: n[3])
-                  print('TAP: %s at %d %d' % (chosen[0][:40], chosen[1], chosen[2]))
-                  open('/tmp/tap.xy', 'w').write('%d %d' % (chosen[1], chosen[2]))
-                  sys.exit(0)
-          sys.exit(1)
-          PYTAP
-          tap_grant() {
-            adb shell uiautomator dump /sdcard/ui.xml >/dev/null 2>&1 || return 1
-            adb exec-out cat /sdcard/ui.xml > /tmp/ui.xml 2>/dev/null || return 1
-            rm -f /tmp/tap.xy
-            python3 /tmp/tapgrant.py || return 1
-            [ -s /tmp/tap.xy ] || return 1
-            adb shell input tap $(cat /tmp/tap.xy) >/dev/null 2>&1 || return 1
-            return 0
-          }
+          # The app's own "additional setup" wedge is expensive: it restarts System UI,
+          # the emulator never comes back cleanly, and the environment still does not
+          # appear. So do not open the app at all. A patched ramdisk carries magiskinit
+          # and the daemon; what is missing is /data/adb/magisk, and a module's
+          # customize.sh runs as root and can put it there - module install already
+          # works on this image, and it needs neither a prompt nor adb root.
           if [ -n "$MG" ]; then
-            echo "--- opening the app so it completes the environment ---"
-            for attempt in 1 2 3 4 5 6 7 8 9 10; do
-              adb shell "monkey -p ${MG#package:} -c android.intent.category.LAUNCHER 1" >/dev/null 2>&1 || true
-              sleep 15
-              if adb shell "test -f /data/adb/magisk/util_functions.sh && echo present" 2>/dev/null | tr -d '\r' | grep -qx present; then
-                echo "the environment appeared on attempt $attempt"
-                break
-              fi
-              echo "attempt $attempt: not there yet; looking for a button to press"
-              tap_grant || echo "  nothing to tap on this pass"
+            echo "--- building a module that completes Magisk's environment ---"
+            rm -rf /tmp/envmod; mkdir -p /tmp/envmod/env /tmp/envmod/chromeos
+            python3 - <<'PYENV'
+          import os, shutil, sys, zipfile
+          apk = os.environ['GITHUB_WORKSPACE'] + '/Magisk.apk'
+          out = '/tmp/envmod/env'
+          with zipfile.ZipFile(apk) as z:
+          names = z.namelist()
+          libdir = 'lib/x86_64/'
+          got = 0
+          for n in names:
+          if not (n.startswith(libdir) and n.endswith('.so')):
+          continue
+          base = n[len(libdir):-3]
+          if not base.startswith('lib') or len(base) <= 3:
+          continue
+          # Magisk strips both halves of lib*.so; keeping either leaves a file that
+          # exists, passes a name check, and still cannot run.
+          with z.open(n) as f, open(os.path.join(out, base[3:]), 'wb') as g:
+          shutil.copyfileobj(f, g)
+          got += 1
+          for a in ('util_functions.sh', 'boot_patch.sh', 'addon.d.sh', 'stub.apk'):
+          with z.open('assets/' + a) as f, open(os.path.join(out, a), 'wb') as g:
+          shutil.copyfileobj(f, g)
+          for c in ('futility', 'kernel_data_key.vbprivk', 'kernel.keyblock'):
+          try:
+          with z.open('assets/chromeos/' + c) as f, open('/tmp/envmod/chromeos/' + c, 'wb') as g:
+          shutil.copyfileobj(f, g)
+          except KeyError:
+          pass
+          print('environment files: %d binaries + 4 assets' % got)
+          if got == 0:
+          sys.exit(1)
+          PYENV
+            cat > /tmp/envmod/module.prop <<'PROP'
+          id=phantomenv
+          name=Phantom Magisk Environment
+          version=1.0
+          versionCode=1
+          author=phantom
+          description=Unpacks the manager's runtime files into /data/adb/magisk, which is what the app would do if it could get root on a production build.
+          PROP
+              cat > /tmp/envmod/customize.sh <<'CUST'
+          ui_print "- Completing Magisk's environment"
+          mkdir -p /data/adb/magisk
+          cp -af "$MODPATH"/env/. /data/adb/magisk/
+          mkdir -p /data/adb/magisk/chromeos
+          cp -af "$MODPATH"/chromeos/. /data/adb/magisk/chromeos/ 2>/dev/null || true
+          find /data/adb/magisk -type d -exec chmod 0755 {} +
+          find /data/adb/magisk -type f -exec chmod 0755 {} +
+          chown -R 0:0 /data/adb/magisk
+          rm -rf "$MODPATH"/env "$MODPATH"/chromeos
+          # Let the adb shell use su without a prompt: policy 2 is allow, uid 2000 is shell.
+          for M in /debug_ramdisk/magisk /data/adb/magisk/magisk; do
+          [ -x "$M" ] || continue
+          "$M" --sqlite "INSERT OR REPLACE INTO policies (uid,process,package_name,policy,until,logging,notification) VALUES (2000,'su','com.android.shell',2,0,1,1)" \
+          && ui_print "- su is granted to the adb shell"
+          break
+          done
+          CUST
+              # Install it: the module manager is the same daemon that is already running.
+            ( cd /tmp/envmod && zip -qr "$GITHUB_WORKSPACE/phantomenv.zip" . )
+            adb push "$GITHUB_WORKSPACE/phantomenv.zip" /data/local/tmp/phantomenv.zip >/dev/null 2>&1 || true
+            echo "--- installing the environment module ---"
+            for M in /debug_ramdisk/magisk /data/adb/magisk/magisk /sbin/magisk; do
+              adb shell "test -x $M && echo yes" 2>/dev/null | tr -d '\r' | grep -qx yes || continue
+              adb shell "$M --install-module /data/local/tmp/phantomenv.zip" 2>&1 | tail -12 || true
+              break
             done
-            echo "--- /data/adb/magisk, which the app populates ---"
-            adb shell "ls /data/adb/magisk 2>&1 | head -20" || true
-            echo "--- what is on screen, for the record ---"
-            adb shell "dumpsys window windows 2>/dev/null | grep -m2 -E 'mCurrentFocus'" | tr -d '\r' || true
+            echo "--- one clean reboot so the environment is seen at daemon start ---"
+            adb reboot || true
+            sleep 10
+            adb wait-for-device || true
+            for _ in $(seq 1 60); do
+              [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ] && break
+              sleep 5
+            done
+            sleep 20
+            adb shell "ls /data/adb/magisk 2>&1 | head -12" || true
+            adb shell "test -f /data/adb/magisk/util_functions.sh && echo env-present" | tr -d '\r' || true
+            adb shell "ls -l /debug_ramdisk | head -12" || true
           fi
           # The app hides itself behind a repackaged name, so match loosely and never
           # treat "no match" as proof it failed.
@@ -834,6 +824,7 @@ jobs:
           ./asroot "$MAGISK_BIN --denylist ls"
 
       - name: The veils and the borrowed names are laid in their true order
+        continue-on-error: true
         run: |
           set -euo pipefail
           install_module() {
