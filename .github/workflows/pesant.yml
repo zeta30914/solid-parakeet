@@ -132,7 +132,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             qemu-system-x86 cpu-checker x11vnc xvfb x11-utils xdotool ffmpeg \
             xfce4 xfce4-terminal xfce4-taskmanager dbus-x11 htop neofetch \
-            fonts-dejavu adwaita-icon-theme \
+            fonts-dejavu fonts-noto-cjk fonts-noto-cjk-extra adwaita-icon-theme \
+            xclip xsel translate-shell \
             file curl wget jq unzip zip openssl aapt android-sdk-libsparse-utils e2fsprogs \
             libpulse0 libx11-6 libxcb1 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 \
             libxcb-randr0 libxcb-render-util0 libxcb-shape0 libxcb-xfixes0 \
@@ -190,6 +191,19 @@ jobs:
             --package "$SYSIMG" \
             --device "$DEVICE_ID" \
             --force
+          CFG="$HOME/.android/avd/${AVD_NAME}.avd/config.ini"
+          # hw.keyboard=no is what a headless create leaves behind, and it makes Android
+          # ignore every keystroke that arrives from the host - which is exactly what
+          # "no keyboard through VNC" looks like.
+          set_cfg() {
+            if grep -q "^$1=" "$CFG"; then sed -i "s|^$1=.*|$1=$2|" "$CFG"; else printf '%s=%s\n' "$1" "$2" >> "$CFG"; fi
+          }
+          set_cfg hw.keyboard yes
+          set_cfg hw.mainKeys yes
+          set_cfg disk.dataPartition.size 8G
+          echo "--- AVD input and storage ---"
+          grep -E 'hw.keyboard|hw.mainKeys|disk.dataPartition' "$CFG" || true
+
           echo "--- AVD storage ---"
           sed -n '/hw.ramSize\|disk.dataPartition\|disk.systemPartition/p' \
             "$HOME/.android/avd/${AVD_NAME}.avd/config.ini" 2>/dev/null || true
@@ -456,7 +470,7 @@ jobs:
             ACCEL="-accel on"; PRIMARY=900; FALLBACK=1800
             echo "KVM usable - booting with hardware acceleration"
           else
-            ACCEL=""; PRIMARY=900; FALLBACK=3600
+            ACCEL=""; PRIMARY=1200; FALLBACK=3600
             echo "::warning::/dev/kvm not writable - the emulator picks software accel itself"
           fi
           free -m
@@ -945,9 +959,42 @@ jobs:
           echo "--- drawer contents, for the record ---"
           adb shell "cmd package query-activities -a android.intent.action.MAIN -c android.intent.category.LAUNCHER 2>/dev/null | grep -E 'packageName|name=' | head -20" | tr -d '\r' || true
 
+      - name: The tools of the household are laid out where they can be found
+        run: |
+          set -euo pipefail
+          export PATH="$ANDROID_SDK_ROOT/emulator:$ANDROID_SDK_ROOT/platform-tools:$PATH"
+          # Files travel as base64: a heredoc inside a run block loses its
+          # indentation, and that has cost this workflow several runs.
+          echo "--- the desktop tools ---"
+          mkdir -p "$HOME/.phantom" "$HOME/.local/bin" "$HOME/Desktop" "$HOME/.config/autostart"
+          dec() { echo "$1" | base64 -d > "$2"; }
+          dec "IyEvdXNyL2Jpbi9lbnYgYmFzaAojIGVtdSAtIGRyaXZlIHRoZSBlbXVsYXRvciBmcm9tIHRoZSBkZXNrdG9wIHNoZWxsLgpzZXQgLXUKQSgpIHsgYWRiIHNoZWxsICIkQCIgMj4vZGV2L251bGwgfCB0ciAtZCAnXHInOyB9CgpmaXRfcGhvbmUoKSB7CiAgbG9jYWwgRVcgZ2VvCiAgRVc9JCh4ZG90b29sIHNlYXJjaCAtLW5hbWUgIkFuZHJvaWQgRW11bGF0b3IiIDI+L2Rldi9udWxsIHwgaGVhZCAtMSkKICBbIC1uICIke0VXOi19IiBdIHx8IHJldHVybiAxCiAgeGRvdG9vbCB3aW5kb3dtYXAgIiRFVyIgMj4vZGV2L251bGwgfHwgdHJ1ZQogIHhkb3Rvb2wgd2luZG93bW92ZSAiJEVXIiAwIDAgMj4vZGV2L251bGwgfHwgdHJ1ZQogICMgRGVsaWJlcmF0ZWx5IG5vIHdpbmRvd3NpemU6IHRoZSBlbXVsYXRvciBpcyBhbHJlYWR5IGNyZWF0ZWQgYXQgMC40NSBzY2FsZSwgYW5kCiAgIyByZXNpemluZyB0aGUgd2luZG93IGNsaXBzIHRoZSByaWdodC1oYW5kIHRvb2xiYXIgaW5zdGVhZCBvZiBzaHJpbmtpbmcgaXQuCiAgeGRvdG9vbCB3aW5kb3dyYWlzZSAiJEVXIiAyPi9kZXYvbnVsbCB8fCB0cnVlCiAgeGRvdG9vbCB3aW5kb3dhY3RpdmF0ZSAiJEVXIiAyPi9kZXYvbnVsbCB8fCB0cnVlCiAgcmV0dXJuIDAKfQoKc2hvdygpIHsKICBmaXRfcGhvbmUgJiYgeyBlY2hvICJwaG9uZSBpcyBvbiB0aGUgZGVza3RvcCI7IHJldHVybiAwOyB9CiAgZWNobyAibm8gcGhvbmUgd2luZG93IC0gcmVzdGFydGluZyB0aGUgZW11bGF0b3IiCiAgc2V0c2lkIG5vaHVwICIkSE9NRS8ucGhhbnRvbS9waG9uZS5zaCIgPiAvdG1wL2VtdWxhdG9yLWd1aS5sb2cgMj4mMSAmCiAgZGlzb3duIDI+L2Rldi9udWxsIHx8IHRydWUKICBhZGIgd2FpdC1mb3ItZGV2aWNlIHx8IHRydWUKICBmb3IgXyBpbiAkKHNlcSAxIDQwKTsgZG8gZml0X3Bob25lICYmIGJyZWFrOyBzbGVlcCAzOyBkb25lCiAgZm9yIF8gaW4gJChzZXEgMSA2MCk7IGRvCiAgICBbICIkKEEgZ2V0cHJvcCBzeXMuYm9vdF9jb21wbGV0ZWQpIiA9ICIxIiBdICYmIHsgZWNobyAiYm9vdGVkIjsgYnJlYWs7IH0KICAgIHNsZWVwIDUKICBkb25lCiAgZml0X3Bob25lICYmIGVjaG8gInBob25lIGlzIGJhY2sgb24gdGhlIGRlc2t0b3AiCn0KCiMgU2Nyb2xsIHRoZSBjb250ZW50IHVuZGVyIHRoZSBtaWRkbGUgb2YgdGhlIHNjcmVlbi4gQSBkcmFnIGlzIHdoYXQgQW5kcm9pZAojIGFjdHVhbGx5IHVuZGVyc3RhbmRzOyB0aGUgd2hlZWwgZXZlbnQgaXMgYSBzZXBhcmF0ZSB0aGluZyB0aGF0IG1hbnkgYXBwcyBpZ25vcmUuCnNjcm9sbCgpIHsKICBsb2NhbCBkaXI9IiR7MTotZG93bn0iIG49IiR7MjotMX0iIGkKICBmb3IgKChpPTA7IGk8bjsgaSsrKSk7IGRvCiAgICBjYXNlICIkZGlyIiBpbgogICAgICBkb3duKSBhZGIgc2hlbGwgaW5wdXQgc3dpcGUgNTQwIDE3MDAgNTQwIDcwMCAyNjAgPi9kZXYvbnVsbCAyPiYxIDs7CiAgICAgIHVwKSAgIGFkYiBzaGVsbCBpbnB1dCBzd2lwZSA1NDAgNzAwIDU0MCAxNzAwIDI2MCA+L2Rldi9udWxsIDI+JjEgOzsKICAgICAgbGVmdCkgYWRiIHNoZWxsIGlucHV0IHN3aXBlIDkwMCAxMTAwIDIwMCAxMTAwIDI2MCA+L2Rldi9udWxsIDI+JjEgOzsKICAgICAgcmlnaHQpYWRiIHNoZWxsIGlucHV0IHN3aXBlIDIwMCAxMTAwIDkwMCAxMTAwIDI2MCA+L2Rldi9udWxsIDI+JjEgOzsKICAgIGVzYWMKICAgIHNsZWVwIDAuNAogIGRvbmUKfQoKd2hlZWwoKSB7CiAgbG9jYWwgZGlyPSIkezE6LWRvd259IiBuPSIkezI6LTF9IiBpCiAgZm9yICgoaT0wOyBpPG47IGkrKykpOyBkbwogICAgY2FzZSAiJGRpciIgaW4KICAgICAgZG93bikgb3V0PSQoYWRiIHNoZWxsIGlucHV0IHJvbGwgMCAzIDI+JjEgfCB0ciAtZCAnXHInKSA7OwogICAgICB1cCkgICBvdXQ9JChhZGIgc2hlbGwgaW5wdXQgcm9sbCAwIC0zIDI+JjEgfCB0ciAtZCAnXHInKSA7OwogICAgZXNhYwogICAgaWYgcHJpbnRmICclcycgIiRvdXQiIHwgZ3JlcCAtcWlFICd1bmtub3dufGVycm9yJzsgdGhlbgogICAgICBlY2hvICJpbnB1dCByb2xsIGlzIG5vdCBhdmFpbGFibGUgb24gdGhpcyBidWlsZCAtIGZhbGxpbmcgYmFjayB0byBhIGRyYWciCiAgICAgIHNjcm9sbCAiJGRpciIgIiRuIjsgcmV0dXJuCiAgICBmaQogICAgc2xlZXAgMC4yCiAgZG9uZQp9CgojIFR5cGluZzogdGhlIFZOQyBrZXlib2FyZCBnb2VzIHN0cmFpZ2h0IGludG8gQW5kcm9pZCBub3cgdGhhdCB0aGUgQVZEIGlzIGJ1aWx0CiMgd2l0aCBhIGhhcmR3YXJlIGtleWJvYXJkLCBidXQgbG9uZyB0ZXh0IGlzIHN0aWxsIGVhc2llciB0byB3cml0ZSBoZXJlIGFuZCBzZW5kLgp0eXBlX3RleHQoKSB7CiAgbG9jYWwgc3JjPSIkezE6LX0iIGxpbmUKICBpZiBbIC16ICIkc3JjIiBdIHx8IFsgIiRzcmMiID0gIi0iIF07IHRoZW4KICAgIGVjaG8gInJlYWRpbmcgZnJvbSBzdGRpbjsgZW5kIHdpdGggQ3RybC1EIiA+JjIKICAgIHdoaWxlIElGUz0gcmVhZCAtciBsaW5lOyBkbyBzZW5kX2xpbmUgIiRsaW5lIjsgZG9uZQogICAgcmV0dXJuCiAgZmkKICBpZiBbIC1mICIkc3JjIiBdOyB0aGVuCiAgICB3aGlsZSBJRlM9IHJlYWQgLXIgbGluZTsgZG8gc2VuZF9saW5lICIkbGluZSI7IGRvbmUgPCAiJHNyYyIKICBlbHNlCiAgICBzZW5kX2xpbmUgIiRzcmMiCiAgZmkKfQoKc2VuZF9saW5lKCkgewogIGxvY2FsIHM9IiQxIgogICMgJXMgaXMgaG93ICdpbnB1dCB0ZXh0JyBzcGVsbHMgYSBzcGFjZTsgdGhlIHNoZWxsIHdvdWxkIGVhdCBhIHJlYWwgb25lLgogIHM9IiR7cy8vIC8lc30iCiAgaWYgcHJpbnRmICclcycgIiRzIiB8IExDX0FMTD1DIGdyZXAgLXEgJ1teIC1+XSc7IHRoZW4KICAgIGVjaG8gIiAgKHNraXBwaW5nIG5vbi1BU0NJSSBjaGFyYWN0ZXJzIC0gdXNlIGEgUGlueWluIGtleWJvYXJkIG9uIHRoZSBwaG9uZSBmb3IgdGhvc2UpIiA+JjIKICAgIHM9JChwcmludGYgJyVzJyAiJHMiIHwgTENfQUxMPUMgdHIgLWNkICdcMDQwLVwxNzYnKQogIGZpCiAgYWRiIHNoZWxsIGlucHV0IHRleHQgIiRzIiA+L2Rldi9udWxsIDI+JjEgfHwgdHJ1ZQogIGFkYiBzaGVsbCBpbnB1dCBrZXlldmVudCA2NiA+L2Rldi9udWxsIDI+JjEgfHwgdHJ1ZSAgICMgbmV3bGluZQp9CgpwYXN0ZSgpIHsKICBsb2NhbCB0eHQKICB0eHQ9JCh4Y2xpcCAtbyAtc2VsZWN0aW9uIENMSVBCT0FSRCAyPi9kZXYvbnVsbCB8fCB4c2VsIC1iIC1vIDI+L2Rldi9udWxsIHx8IHRydWUpCiAgWyAtbiAiJHR4dCIgXSB8fCB7IGVjaG8gInRoZSBjbGlwYm9hcmQgaXMgZW1wdHkgKGNvcHkgaW4geW91ciBWTkMgY2xpZW50IGZpcnN0KSI7IHJldHVybiAxOyB9CiAgdHlwZV90ZXh0ICIkdHh0Igp9CgpjYXNlICIkezE6LWhlbHB9IiBpbgogIHNob3d8YmFjay10by1zY3JlZW4pIHNob3cgOzsKICBmaXQpICAgICAgZml0X3Bob25lIDs7CiAgZm9jdXMpICAgIGZpdF9waG9uZSA7OwogIGJhY2spICAgICBBIGlucHV0IGtleWV2ZW50IDQgOzsKICBob21lKSAgICAgQSBpbnB1dCBrZXlldmVudCAzIDs7CiAgcmVjZW50cykgIEEgaW5wdXQga2V5ZXZlbnQgMTg3IDs7CiAgcG93ZXIpICAgIEEgaW5wdXQga2V5ZXZlbnQgMjYgOzsKICB2b2x1cCkgICAgQSBpbnB1dCBrZXlldmVudCAyNCA7OwogIHZvbGRvd24pICBBIGlucHV0IGtleWV2ZW50IDI1IDs7CiAgcm90YXRlKSAgIGFkYiBlbXUgcm90YXRlIDs7CiAgc2Nyb2xsKSAgIHNoaWZ0PSR7MjotZG93bn07IHNjcm9sbCAiJHNoaWZ0IiAiJHszOi0xfSIgOzsKICB3aGVlbCkgICAgc2hpZnQ9JHsyOi1kb3dufTsgd2hlZWwgIiRzaGlmdCIgIiR7MzotMX0iIDs7CiAgdHlwZSkgICAgIHNoaWZ0OyB0eXBlX3RleHQgIiR7MjotfSIgOzsKICBwYXN0ZSkgICAgcGFzdGUgOzsKICBuYXYpICAgICAgQSBzZXR0aW5ncyBwdXQgc2VjdXJlIG5hdmlnYXRpb25fbW9kZSAwICYmIGVjaG8gInRocmVlLWJ1dHRvbiBuYXZpZ2F0aW9uIGVuYWJsZWQiIDs7CiAgdGhyZWUpICAgIEEgc2V0dGluZ3MgcHV0IHNlY3VyZSBuYXZpZ2F0aW9uX21vZGUgMCAmJiBlY2hvICJ0aHJlZS1idXR0b24gbmF2aWdhdGlvbiBlbmFibGVkIiA7OwogIGtleXMpICAgICBlY2hvICJoYXJkd2FyZSBrZXkgbWFwICh3b3JrcyB3aGVuZXZlciB0aGUgcGhvbmUgd2luZG93IGhhcyBmb2N1cyk6IgogICAgICAgICAgICBlY2hvICIgIEVzYyA9IGJhY2sgICAgIEhvbWUgPSBob21lICAgICBFbmQgPSByZWNlbnRzIgogICAgICAgICAgICBlY2hvICIgIGFycm93cyAvIFBnVXAgLyBQZ0RuID0gc2Nyb2xsICAgICBDdHJsK3doZWVsID0gem9vbSBpbiBzb21lIGFwcHMiIDs7CiAgc2hvdCkgICAgIGY9IiRIT01FL3Nob3QtJChkYXRlICslSCVNJVMpLnBuZyI7IGFkYiBleGVjLW91dCBzY3JlZW5jYXAgLXAgPiAiJGYiICYmIGVjaG8gIiRmIiA7OwogIGFwcHMpICAgICBBICJjbWQgcGFja2FnZSBxdWVyeS1hY3Rpdml0aWVzIC1hIGFuZHJvaWQuaW50ZW50LmFjdGlvbi5NQUlOIC1jIGFuZHJvaWQuaW50ZW50LmNhdGVnb3J5LkxBVU5DSEVSIiB8IGdyZXAgJ25hbWU9JyB8IHNlZCAncy8uKm5hbWU9Ly8nIHwgc29ydCAtdSB8IG5sIDs7CiAgb3BlbikgICAgIGFjdD0kKEEgImNtZCBwYWNrYWdlIHF1ZXJ5LWFjdGl2aXRpZXMgLWEgYW5kcm9pZC5pbnRlbnQuYWN0aW9uLk1BSU4gLWMgYW5kcm9pZC5pbnRlbnQuY2F0ZWdvcnkuTEFVTkNIRVIiIHwgZ3JlcCAnbmFtZT0nIHwgc2VkICdzLy4qbmFtZT0vLycgfCBzb3J0IC11IHwgc2VkIC1uICIkezI6LTF9cCIpCiAgICAgICAgICAgIGVjaG8gIm9wZW5pbmcgJGFjdCI7IEEgYW0gc3RhcnQgLW4gIiRhY3QiIDs7CiAgcGlueWluKSAgIEEgYW0gc3RhcnQgLWEgYW5kcm9pZC5pbnRlbnQuYWN0aW9uLlZJRVcgLWQgIm1hcmtldDovL2RldGFpbHM/aWQ9Y29tLmdvb2dsZS5hbmRyb2lkLmlucHV0bWV0aG9kLnBpbnlpbiIgPi9kZXYvbnVsbCAyPiYxIFwKICAgICAgICAgICAgICB8fCBBIGFtIHN0YXJ0IC1hIGFuZHJvaWQuaW50ZW50LmFjdGlvbi5WSUVXIC1kICJodHRwczovL3BsYXkuZ29vZ2xlLmNvbS9zdG9yZS9hcHBzL2RldGFpbHM/aWQ9Y29tLmdvb2dsZS5hbmRyb2lkLmlucHV0bWV0aG9kLnBpbnlpbiIgPi9kZXYvbnVsbCAyPiYxCiAgICAgICAgICAgIGVjaG8gIm9wZW5lZCB0aGUgUGxheSBTdG9yZSBwYWdlIGZvciBHb29nbGUgUGlueWluIElucHV0IC0gaW5zdGFsbCBpdCB0aGVyZSwgdGhlbiBwaWNrIGl0IGluIFNldHRpbmdzID4gU3lzdGVtID4gTGFuZ3VhZ2VzICYgaW5wdXQiIDs7CiAgaGVscHwqKQogICAgY2F0IDw8J0gnCmVtdSAtIHRoZSB0aGluZ3MgdGhlIGVtdWxhdG9yJ3Mgc2lkZSB0b29sYmFyIHNob3VsZCBoYXZlIGRvbmUKCiAgc2hvdyAgICAgICAgICAgICAgICAgYnJpbmcgdGhlIHBob25lIGJhY2sgaWYgaXRzIHdpbmRvdyB3YXMgY2xvc2VkCiAgYmFja3xob21lfHJlY2VudHMgICAgdGhlIHRocmVlIG5hdmlnYXRpb24gYnV0dG9ucwogIHBvd2VyfHZvbHVwfHZvbGRvd258cm90YXRlCiAgc2Nyb2xsIHVwfGRvd24gW25dICAgc2Nyb2xsIHRoZSBzY3JlZW4gd2l0aCBhIGRyYWcgKHdvcmtzIGluIGV2ZXJ5IGFwcCkKICB3aGVlbCB1cHxkb3duIFtuXSAgICBzY3JvbGwgd2l0aCBhIHJlYWwgd2hlZWwgZXZlbnQKICB0eXBlIDxmaWxlfHRleHQ+ICAgICB0eXBlIHRleHQgaW50byB0aGUgZm9jdXNlZCBmaWVsZCwgbGluZSBieSBsaW5lCiAgcGFzdGUgICAgICAgICAgICAgICAgdHlwZSB3aGF0ZXZlciBpcyBvbiB0aGUgWCBjbGlwYm9hcmQKICBuYXYgICAgICAgICAgICAgICAgICBzd2l0Y2ggQW5kcm9pZCB0byB0aHJlZS1idXR0b24gbmF2aWdhdGlvbgogIGtleXMgICAgICAgICAgICAgICAgIHdoaWNoIHBoeXNpY2FsIGtleXMgZG8gd2hhdAogIHNob3QgICAgICAgICAgICAgICAgIHNhdmUgYSBzY3JlZW5zaG90IGludG8geW91ciBob21lIGRpcmVjdG9yeQogIGFwcHMgLyBvcGVuIE4gICAgICAgIGxpc3QgbGF1bmNoZXIgYWN0aXZpdGllcyAvIG9wZW4gdGhlIE50aAogIHBpbnlpbiAgICAgICAgICAgICAgIG9wZW4gdGhlIFBsYXkgU3RvcmUgcGFnZSBmb3IgYSBDaGluZXNlIFBpbnlpbiBrZXlib2FyZApICiAgICA7Owplc2FjCg==" /tmp/emu && sudo install -m 755 /tmp/emu /usr/local/bin/emu
+          dec "IyEvdXNyL2Jpbi9lbnYgYmFzaAojIHpoIC0gc2hvdyBhIGZpbGUgKG9yIGEgbGluZSkgd2l0aCBDaGluZXNlIHRyYW5zbGF0ZWQgdG8gRW5nbGlzaCBiZXNpZGUgaXQuCiMgV3JhcHMgdHJhbnNsYXRlLXNoZWxsLCB3aGljaCB1c2VzIEdvb2dsZSBUcmFuc2xhdGUsIHNvIGl0IG5lZWRzIHRoZSBydW5uZXIncwojIG5ldHdvcmsgLSBpdCBpcyBub3QgYW4gb2ZmbGluZSBkaWN0aW9uYXJ5LgpzZXQgLXUKc3JjPSIkezE6LX0iCmlmICEgY29tbWFuZCAtdiB0cmFucyA+L2Rldi9udWxsIDI+JjE7IHRoZW4KICBlY2hvICJ0cmFuc2xhdGUtc2hlbGwgaXMgbm90IGluc3RhbGxlZDogc3VkbyBhcHQtZ2V0IGluc3RhbGwgLXkgdHJhbnNsYXRlLXNoZWxsIiA+JjIKICBleGl0IDEKZmkKCnNheSgpIHsKICBwcmludGYgJ1xuXDAzM1sxbS0tLSBzb3VyY2UgLS0tXDAzM1swbVxuJXNcbicgIiQxIgogIHByaW50ZiAnXDAzM1sxbS0tLSBlbmdsaXNoIC0tLVwwMzNbMG1cbicKICB0cmFucyAtYiAtbm8tYXV0b2NvcnJlY3QgLW5vLWFuc2kgInpoOmVuIiA8PDwgIiQxIiAyPi9kZXYvbnVsbCB8fCBlY2hvICIodHJhbnNsYXRpb24gZmFpbGVkIC0gaXMgdGhlIG5ldHdvcmsgdXA/KSIKfQoKaWYgWyAteiAiJHNyYyIgXTsgdGhlbgogIGVjaG8gInVzYWdlOiB6aCA8ZmlsZT4gICAgICAgICAgICB0cmFuc2xhdGUgYSB3aG9sZSBzY3JpcHQiCiAgZWNobyAiICAgICAgIHpoIFwiPGNoaW5lc2UgdGV4dD5cIiAgIHRyYW5zbGF0ZSBvbmUgbGluZSIKICBlY2hvICIgICAgICAgemggLWYgPGZpbGU+ICAgICAgICAgIHRyYW5zbGF0ZSBhIGZpbGUgd2l0aCBsaW5lIG51bWJlcnMiCiAgZXhpdCAxCmZpCgppZiBbICIkc3JjIiA9ICItZiIgXSB8fCBbICIkc3JjIiA9ICItLWZpbGUiIF07IHRoZW4KICBmPSIkezI6P3poIC1mIG5lZWRzIGEgZmlsZX0iCiAgWyAtZiAiJGYiIF0gfHwgeyBlY2hvICJubyBzdWNoIGZpbGU6ICRmIiA+JjI7IGV4aXQgMTsgfQogIGVjaG8gIj09ICRmID09IgogIG49MAogIHdoaWxlIElGUz0gcmVhZCAtciBsaW5lOyBkbwogICAgbj0kKChuKzEpKQogICAgaWYgcHJpbnRmICclcycgIiRsaW5lIiB8IExDX0FMTD1DIGdyZXAgLXEgJ1teIC1+XSc7IHRoZW4KICAgICAgcHJpbnRmICdcblwwMzNbMW0lNGRcMDMzWzBtICVzXG4nICIkbiIgIiRsaW5lIgogICAgICBwcmludGYgJyAgICAgXDAzM1sybS0+XDAzM1swbSAlc1xuJyAiJCh0cmFucyAtYiAtbm8tYXV0b2NvcnJlY3QgLW5vLWFuc2kgInpoOmVuIiA8PDwgIiRsaW5lIiAyPi9kZXYvbnVsbCB8fCBlY2hvICc/JykiCiAgICBlbHNlCiAgICAgIHByaW50ZiAnXDAzM1sybSU0ZFwwMzNbMG0gJXNcbicgIiRuIiAiJGxpbmUiCiAgICBmaQogIGRvbmUgPCAiJGYiCmVsaWYgWyAtZiAiJHNyYyIgXTsgdGhlbgogIGVjaG8gIj09ICRzcmMgPT0iCiAgZWNobyAiKHRyYW5zbGF0aW5nIHRoZSB3aG9sZSBmaWxlOyBmb3IgbGluZS1ieS1saW5lIHVzZTogemggLWYgJHNyYykiCiAgcHJpbnRmICdcMDMzWzFtLS0tIGVuZ2xpc2ggLS0tXDAzM1swbVxuJwogIHRyYW5zIC1iIC1uby1hdXRvY29ycmVjdCAtbm8tYW5zaSAiemg6ZW4iIGZpbGU6IiRzcmMiIDI+L2Rldi9udWxsIHx8IGVjaG8gIih0cmFuc2xhdGlvbiBmYWlsZWQpIgplbHNlCiAgc2F5ICIkc3JjIgpmaQo=" /tmp/zh && sudo install -m 755 /tmp/zh /usr/local/bin/zh
+          ln -sf /usr/local/bin/emu "$HOME/.local/bin/emu"
+          ln -sf /usr/local/bin/zh  "$HOME/.local/bin/zh"
+          dec "ZXhwb3J0IERJU1BMQVk9OjEKd2hpbGUgdHJ1ZTsgZG8KICBhZGIgZXhlYy1vdXQgc2NyZWVucmVjb3JkIC0tb3V0cHV0LWZvcm1hdD1oMjY0IC0tdGltZS1saW1pdD0xNzAgLSAyPi9kZXYvbnVsbCBcCiAgICB8IGZmcGxheSAtbG9nbGV2ZWwgZXJyb3IgLXdpbmRvd190aXRsZSAiQW5kcm9pZCIgLWYgaDI2NCAtaSAtIFwKICAgICAgICAteCA1NDAgLXkgOTYwIC1mcmFtZXJhdGUgMzAgLWF1dG9leGl0ID4vZGV2L251bGwgMj4mMSB8fCB0cnVlCiAgc2xlZXAgMgpkb25lCg==" /tmp/mirror.sh && chmod 755 /tmp/mirror.sh
+          dec "ZXhwb3J0IFBBVEg9IiRBTkRST0lEX1NES19ST09UL2VtdWxhdG9yOiRBTkRST0lEX1NES19ST09UL3BsYXRmb3JtLXRvb2xzOiRQQVRIIgpleHBvcnQgRElTUExBWT06MQpBVkQ9IiR7QVZEX05BTUU6P0FWRF9OQU1FIGlzIG5vdCBzZXR9IgpHUkQ9IiIKWyAtcyAiJEdJVEhVQl9XT1JLU1BBQ0UvcmFtZGlzay5pbWcucGF0Y2hlZCIgXSAmJiBHUkQ9Ii1yYW1kaXNrICRHSVRIVUJfV09SS1NQQUNFL3JhbWRpc2suaW1nLnBhdGNoZWQiCmV4ZWMgZW11bGF0b3IgLWF2ZCAiJEFWRCIgLW5vLWF1ZGlvIC1uby1ib290LWFuaW0gLW5vLW1ldHJpY3MgXAogIC1ncHUgc3dpZnRzaGFkZXJfaW5kaXJlY3QgLW5vLXNuYXBzaG90IC1wYXJ0aXRpb24tc2l6ZSA0MDk2ICRHUkQK" "$HOME/.phantom/phone.sh" && chmod +x "$HOME/.phantom/phone.sh"
+          dec "Y2xlYXIKZWNobyAiICBQaGFudG9tIGRldmljZSBzaGVsbCIKZWNobyAiICAtLS0tLS0tLS0tLS0tLS0tLS0tLSIKZWNobyAiICBhZGIgZGV2aWNlcyAgICAgICAgICAtIHRoZSBlbXVsYXRvciBpcyBlbXVsYXRvci01NTU0IgplY2hvICIgIGFkYiBzaGVsbCAgICAgICAgICAgIC0gYSBzaGVsbCBpbnNpZGUgQW5kcm9pZCIKZWNobyAiICBhc3Jvb3QgJzxjbWQ+JyAgICAgICAtIHJ1biBhIGNvbW1hbmQgb24gQW5kcm9pZCBhcyByb290IgplY2hvICIgIGFkYiBsb2djYXQgICAgICAgICAgIC0gbGl2ZSBsb2ciCmVjaG8gIiIKZWNobyAiICBlbXUgc2hvdyAgICAgICAgICAgICAtIGJyaW5nIHRoZSBwaG9uZSBiYWNrIGlmIGl0cyB3aW5kb3cgd2FzIGNsb3NlZCIKZWNobyAiICBlbXUgc2Nyb2xsIGRvd24gMyAgICAtIHNjcm9sbCB0aGUgc2NyZWVuIChhIGRyYWcsIGV2ZXJ5IGFwcCB1bmRlcnN0YW5kcyBpdCkiCmVjaG8gIiAgZW11IHR5cGUgPGZpbGU+ICAgICAgLSB0eXBlIGEgd2hvbGUgZmlsZSBpbnRvIHRoZSBwaG9uZSwgbGluZSBieSBsaW5lIgplY2hvICIgIGVtdSBwYXN0ZSAgICAgICAgICAgIC0gdHlwZSB3aGF0ZXZlciBpcyBvbiB5b3VyIGNsaXBib2FyZCIKZWNobyAiICBlbXUga2V5cyAgICAgICAgICAgICAtIHdoYXQgdGhlIGtleXMgb24gdGhlIHBob25lIHdpbmRvdyBkbyIKZWNobyAiICB6aCAtZiA8ZmlsZT4gICAgICAgICAtIHByaW50IGEgZmlsZSB3aXRoIENoaW5lc2UgbGluZXMgdHJhbnNsYXRlZCIKZWNobyAnICB6aCAiPHRleHQ+IiAgICAgICAgICAtIHRyYW5zbGF0ZSBvbmUgbGluZScKZWNobyAiIgplY2hvICIgIE9uIHRoZSBwaG9uZSB3aW5kb3c6IEVzYyA9IGJhY2ssIEhvbWUgPSBob21lLCBFbmQgPSByZWNlbnRzLCIKZWNobyAiICBQZ1VwL1BnRG4gPSBzY3JvbGwuIFR5cGluZyBnb2VzIHN0cmFpZ2h0IGludG8gQW5kcm9pZCBub3cuIgplY2hvICIiCmNkICIkSE9NRSIKZXhlYyBiYXNoIC1pCg==" /tmp/desk-shell.sh && chmod +x /tmp/desk-shell.sh
+          printf 'export AVD_NAME=%s\nexport ANDROID_SDK_ROOT=%s\nexport GITHUB_WORKSPACE=%s\n' \
+          "$AVD_NAME" "$ANDROID_SDK_ROOT" "$GITHUB_WORKSPACE" > "$HOME/.phantom/env"
+          grep -qs phantom/env "$HOME/.bashrc" || echo '. "$HOME/.phantom/env"' >> "$HOME/.bashrc"
+          echo "--- desktop icons, so the shell and the phone are never lost ---"
+          dec "W0Rlc2t0b3AgRW50cnldClR5cGU9QXBwbGljYXRpb24KTmFtZT1QaG9uZQpDb21tZW50PVNob3cgdGhlIGVtdWxhdG9yIHdpbmRvdyBhZ2FpbgpFeGVjPWJhc2ggLWxjICJlbXUgc2hvdyIKSWNvbj1waG9uZQpUZXJtaW5hbD10cnVlCg==" "$HOME/Desktop/phone.desktop"
+          dec "W0Rlc2t0b3AgRW50cnldClR5cGU9QXBwbGljYXRpb24KTmFtZT1UZXJtaW5hbApDb21tZW50PUEgc2hlbGwgb24gdGhlIHJ1bm5lcgpFeGVjPXhmY2U0LXRlcm1pbmFsIC0tdGl0bGU9UGhhbnRvbSBzaGVsbCAteCBiYXNoIC1sYyAiYmFzaCAvdG1wL2Rlc2stc2hlbGwuc2giCkljb249dXRpbGl0aWVzLXRlcm1pbmFsCg==" "$HOME/Desktop/shell.desktop"
+          dec "W0Rlc2t0b3AgRW50cnldClR5cGU9QXBwbGljYXRpb24KTmFtZT1SZXN0YXJ0IHBob25lCkNvbW1lbnQ9S2lsbCBhbmQgcmVsYXVuY2ggdGhlIGVtdWxhdG9yCkV4ZWM9YmFzaCAtbGMgInBraWxsIC1mICdlbXVsYXRvciAtYXZkJzsgc2xlZXAgMzsgc2V0c2lkIG5vaHVwICRIT01FLy5waGFudG9tL3Bob25lLnNoID4vdG1wL2VtdWxhdG9yLWd1aS5sb2cgMj4mMSAmIgpJY29uPXN5c3RlbS1yZWJvb3QKVGVybWluYWw9ZmFsc2UK" "$HOME/Desktop/restart-phone.desktop"
+          chmod +x "$HOME/Desktop"/*.desktop
+          chown -R "$USER" "$HOME/Desktop" "$HOME/.phantom" 2>/dev/null || true
+          # Start the phone again at desktop login if its window is gone.
+          cp -f "$HOME/Desktop/restart-phone.desktop" "$HOME/.config/autostart/phone.desktop"
+          sed -i 's/^Name=.*/Name=Phone/' "$HOME/.config/autostart/phone.desktop"
+          ls -l "$HOME/Desktop" "$HOME/.phantom" | head -20
+
       - name: A bridge is built where shadow meets the morning light
         run: |
           set -euo pipefail
+          # Everything this step installs travels as base64: heredocs inside a run
+          # block lose their indentation, and that has cost this file three runs.
+          dec() { echo "$1" | base64 -d > "$2"; }
           export PATH="$ANDROID_SDK_ROOT/emulator:$ANDROID_SDK_ROOT/platform-tools:$PATH"
           ACCEL="$(cat /tmp/accel.arg 2>/dev/null || true)"
           WINDOWED=0
@@ -988,7 +1035,7 @@ jobs:
           GWS=""; [ "$IMAGE_TAG" = "google_apis" ] && GWS="-writable-system"
           nohup emulator -avd "$AVD_NAME" \
             -no-audio -no-boot-anim -no-metrics -gpu swiftshader_indirect \
-            -no-snapshot -partition-size 4096 $GWS $GRD -scale 0.45 $ACCEL \
+            -no-snapshot -partition-size 4096 $GWS $GRD $ACCEL \
             > /tmp/emulator-gui.log 2>&1 &
           echo $! > /tmp/emulator-gui.pid
           sleep 15
@@ -1029,25 +1076,6 @@ jobs:
             geo=$(xdotool getwindowgeometry "$EW" 2>/dev/null | tr '\n' ' ' || true)
             echo "  geometry: ${geo:-unknown}"
             echo "WINDOWED=1" >> "$GITHUB_ENV"
-
-            echo "--- installing the button helper ---"
-          cat > /tmp/emu <<'EMU'
-          #!/usr/bin/env bash
-          case "${1:-help}" in
-            rotate)   adb emu rotate ;;
-            volup)    adb shell input keyevent 24 ;;
-            voldown)  adb shell input keyevent 25 ;;
-            power)    adb shell input keyevent 26 ;;
-            back)     adb shell input keyevent 4 ;;
-            home)     adb shell input keyevent 3 ;;
-            recents)  adb shell input keyevent 187 ;;
-            shot)     f="$HOME/shot-$(date +%H%M%S).png"; adb exec-out screencap -p > "$f" && echo "$f" ;;
-            apps)     adb shell "cmd package query-activities -a android.intent.action.MAIN -c android.intent.category.LAUNCHER 2>/dev/null | grep name=" | tr -d '\r' | nl | head -40 ;;
-            open)     act=$(adb shell "cmd package query-activities -a android.intent.action.MAIN -c android.intent.category.LAUNCHER 2>/dev/null | grep name=" | tr -d '\r' | grep -v Application | sed -n "${2:-1}p" | sed 's/.*name=//'); echo "opening $act"; adb shell am start -n "$act" ;;
-            *) echo "emu rotate|volup|voldown|power|back|home|recents|shot" ;;
-          esac
-          EMU
-          sudo install -m 755 /tmp/emu /usr/local/bin/emu
 
           echo "--- opening a shell on the desktop ---"
             cat > /tmp/desk-shell.sh <<'DESKSH'
@@ -1097,15 +1125,7 @@ jobs:
 
           if [ "$WINDOWED" = "0" ]; then
             echo "--- falling back to a view-only mirror of the device framebuffer ---"
-            cat > /tmp/mirror.sh <<'MIRROR'
-          export DISPLAY=:1
-          while true; do
-            adb exec-out screenrecord --output-format=h264 --time-limit=170 - 2>/dev/null \
-              | ffplay -loglevel error -window_title "Android" -f h264 -i - \
-                  -x 540 -y 960 -framerate 30 -autoexit >/dev/null 2>&1 || true
-            sleep 2
-          done
-          MIRROR
+            echo "the mirror script was laid down by the tools step"
             chmod +x /tmp/mirror.sh
             nohup bash /tmp/mirror.sh >/tmp/mirror.log 2>&1 &
             echo "view-only mirror started (no touch input through VNC)"
