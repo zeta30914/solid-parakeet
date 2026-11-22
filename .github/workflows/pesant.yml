@@ -526,7 +526,6 @@ jobs:
           set +e
           ./avdroot root "$AVD_NAME" \
             --magisk "$PWD/Magisk.apk" \
-            --no-install \
             --yes \
             --timeout "$BOOT_TIMEOUT" \
             --emulator-args "-no-audio -no-boot-anim -no-window -no-metrics -gpu swiftshader_indirect -no-snapshot -partition-size 4096 -writable-system $ACCEL"
@@ -836,6 +835,7 @@ jobs:
           echo "STORE_ICON=0" >> "$GITHUB_ENV"
 
           echo "--- installing the Magisk manager app ---"
+          ./avdroot install 2>&1 | tail -5 || echo "::warning::avdroot install returned non-zero"
           if [ -f "$GITHUB_WORKSPACE/Magisk.apk" ]; then
             adb install -r -g "$GITHUB_WORKSPACE/Magisk.apk" || echo "::warning::adb install of the Magisk app failed"
           else
