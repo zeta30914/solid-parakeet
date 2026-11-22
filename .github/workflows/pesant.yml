@@ -265,6 +265,21 @@ jobs:
           sed -i '/PlayStore.enabled/d' "$CFG"
           grep -n 'image.sysdir\|PlayStore\|tag.id' "$CFG" || true
 
+          # The patch needs the installer, and the relics step that fetches it comes
+          # later in the job, so take it here if it is not already on disk.
+          if [ ! -s "$PWD/Magisk.apk" ]; then
+            echo "--- fetching Magisk $MAGISK_VERSION for the patch ---"
+            wget -q --tries=3 "https://github.com/topjohnwu/Magisk/releases/download/${MAGISK_VERSION}/Magisk-${MAGISK_VERSION}.apk" -O Magisk.apk || true
+          fi
+          if [ -s "$PWD/Magisk.apk" ]; then
+            echo "installer: $(wc -c < "$PWD/Magisk.apk") bytes"
+            unzip -l "$PWD/Magisk.apk" | grep -c 'lib/x86_64/libmagisk' | sed 's/^/x86_64 magisk entries: /' || true
+            unzip -l "$PWD/Magisk.apk" | grep -q 'assets/stub.apk' && echo "the installer carries assets/stub.apk" || \
+              echo "::warning::this installer has no assets/stub.apk"
+          else
+            echo "::error::no Magisk.apk to patch with"; exit 1
+          fi
+
           echo "--- avdroot, as it sees the staged AVD ---"
           HOME="$RUNDIR" ./avdroot list || true
           HOME="$RUNDIR" ./avdroot status PlayStage || true
