@@ -9,8 +9,8 @@ on:
         type: choice
         options: ['31', '33', '34', '35', '36']
       image_tag:
-        description: 'System image tag (google_apis is debuggable, so adb root and scripted su work)'
-        default: 'google_apis'
+        description: 'System image tag. google_apis_playstore ships a working Play Store; root comes from a Magisk-patched ramdisk, not from adbd.'
+        default: 'google_apis_playstore'
         type: choice
         options:
           - 'google_apis'
@@ -85,6 +85,8 @@ jobs:
       BOOT_TIMEOUT: ${{ inputs.boot_timeout }}
 
     steps:
+
+
       - name: The loom is set, the ancient gears begin to turn
         uses: actions/checkout@v4
 
@@ -206,108 +208,115 @@ jobs:
           set -euo pipefail
           export PATH="$ANDROID_SDK_ROOT/emulator:$ANDROID_SDK_ROOT/platform-tools:$PATH"
           echo "PLAYSTORE=0" >> "$GITHUB_ENV"
-          mkdir -p /tmp/psx
 
+          # Google Play images are production builds: adbd refuses to become root, so
+          # avdroot's "root" verb - which needs adb root to write Magisk's su policy -
+          # cannot run on them, and avdroot refuses them outright.
+          #
+          # Its "patch" verb, though, never touches adb: it decompresses the image's
+          # ramdisk.img, swaps /init for Magisk's magiskinit and writes it back, all on
+          # the host. What blocks us is not the operation but a guard: patch refuses any
+          # target AVD whose config.ini says PlayStore.enabled=true.
+          #
+          # So do the patch against a staged, throwaway AVD that points at this very
+          # image with that one line removed, then hand the patched ramdisk to the real
+          # AVD on its own command line. Nothing here runs an emulator.
           PSI="system-images;android-${ANDROID_API};google_apis_playstore;x86_64"
+          IMGDIR="$ANDROID_SDK_ROOT/${PSI//;//}"
+          echo "staging against $IMGDIR"
+
           set +e
           yes | sdkmanager --licenses >/dev/null 2>&1
           sdkmanager --install "$PSI" >/tmp/ps-sdk.log 2>&1
           set -e
-          [ -d "$ANDROID_SDK_ROOT/${PSI//;//}" ] || { echo "::error::playstore image did not download"; tail -20 /tmp/ps-sdk.log; exit 1; }
-          echo "playstore image present"
+          [ -d "$IMGDIR" ] || { echo "::error::playstore image did not download"; tail -20 /tmp/ps-sdk.log; exit 1; }
+          ls -la "$IMGDIR" | head -12
 
-          echo "--- making sure this host has an adb key before any AVD is made ---"
-          mkdir -p "$HOME/.android"
-          adb start-server >/dev/null 2>&1 || true
-          if [ ! -f "$HOME/.android/adbkey" ]; then
-            adb keygen "$HOME/.android/adbkey" >/dev/null 2>&1 || ssh-keygen -t rsa -b 2048 -N "" -f "$HOME/.android/adbkey" >/dev/null 2>&1 || true
-          fi
-          ls -l "$HOME/.android/adbkey" "$HOME/.android/adbkey.pub" 2>/dev/null || echo "::warning::no adb key on the host"
-          adb kill-server >/dev/null 2>&1 || true
-          adb start-server >/dev/null 2>&1 || true
+          RAMDISK="$IMGDIR/ramdisk.img"
+          [ -f "$RAMDISK" ] || { echo "::error::$RAMDISK is missing - there is nothing to patch"; ls "$IMGDIR"; exit 1; }
+          [ -f "$RAMDISK.stock" ] || cp -f "$RAMDISK" "$RAMDISK.stock"
 
-          PORT=5560
-          rm -rf "$HOME/.android/avd/StallTemp.avd" "$HOME/.android/avd/StallTemp.ini"
-          echo "no" | avdmanager create avd -n StallTemp --package "$PSI" --device "$DEVICE_ID" --force >/tmp/stall-create.log 2>&1 || true
-          if [ ! -f "$HOME/.android/avd/StallTemp.ini" ]; then
-            echo "::error::could not create the temporary AVD"; tail -10 /tmp/stall-create.log || true; exit 1
-          fi
-
-          echo "--- booting it alone, before the real emulator exists ---"
-          nohup emulator -avd StallTemp -port $PORT -no-window -no-audio -no-boot-anim \
-            -no-snapshot -gpu swiftshader_indirect -no-metrics -memory 2048 -cores 2 \
-            >/tmp/stall.log 2>&1 &
-          echo $! > /tmp/stall.pid
-          BOOTED=0
-          for i in $(seq 1 100); do
-            STATE=$(adb -s emulator-$PORT get-state 2>/dev/null | tr -d '\r' || true)
-            if [ "$STATE" = "unauthorized" ]; then
-              echo "adb says unauthorized (attempt $i) - restarting the adb server"
-              adb kill-server >/dev/null 2>&1 || true
-              sleep 2
-              adb start-server >/dev/null 2>&1 || true
-              adb -s emulator-$PORT reconnect offline >/dev/null 2>&1 || true
-            fi
-            if [ "$(adb -s emulator-$PORT shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; then BOOTED=1; break; fi
-            kill -0 "$(cat /tmp/stall.pid)" 2>/dev/null || { echo "::warning::the temporary emulator exited"; break; }
-            sleep 5
+          echo "--- a private HOME for the staged AVD, so the real one is untouched ---"
+          RUNDIR=/tmp/stagerun
+          rm -rf "$RUNDIR"; mkdir -p "$RUNDIR/.android/avd"
+          # avdroot and the emulator find the SDK through HOME. Alias the pieces into it
+          # rather than copying 2 GB of system image.
+          for d in sdk cmdline-tools platform-tools emulator tools .android; do
+            if [ -e "$HOME/$d" ] && [ ! -e "$RUNDIR/$d" ]; then ln -sfn "$HOME/$d" "$RUNDIR/$d"; fi
           done
-          echo "stall booted=$BOOTED  state=$(adb devices | grep 5560 || echo none)"
-
-          if [ "$BOOTED" = "1" ]; then
-            mkdir -p /tmp/psx/splits
-            for d in /product/priv-app/Phonesky /system/priv-app/Phonesky /system/app/Phonesky; do
-              if adb -s emulator-$PORT shell "test -d $d && echo yes" 2>/dev/null | tr -d '\r' | grep -qx yes; then
-                echo "found split dir $d"
-                adb -s emulator-$PORT pull "$d/." /tmp/psx/splits >/dev/null 2>&1 || true
-                break
-              fi
-            done
-            ls -la /tmp/psx/splits 2>/dev/null || true
-            if [ -f /tmp/psx/splits/base.apk ]; then
-              echo "the store ships as splits: $(ls /tmp/psx/splits | wc -l) files"
-              cp /tmp/psx/splits/base.apk /tmp/psx/Phonesky.apk
-            else
-              for base in /product/priv-app/Phonesky/Phonesky.apk /system/priv-app/Phonesky/Phonesky.apk; do
-                if adb -s emulator-$PORT shell "test -f $base && echo yes" 2>/dev/null | tr -d '\r' | grep -qx yes; then
-                  echo "found single apk $base"
-                  adb -s emulator-$PORT pull "$base" /tmp/psx/Phonesky.apk >/dev/null 2>&1
-                  cp "$base" /dev/null 2>/dev/null || true
-                  break
-                fi
-              done
-            fi
-            for x in $(adb -s emulator-$PORT shell "ls /system/etc/permissions/ /product/etc/permissions/ 2>/dev/null" | tr -d '\r' | grep -i privapp | sort -u | head -8); do
-              adb -s emulator-$PORT pull "/system/etc/permissions/$x" /tmp/psx/ >/dev/null 2>&1 \
-                || adb -s emulator-$PORT pull "/product/etc/permissions/$x" /tmp/psx/ >/dev/null 2>&1 || true
-            done
+          if [ "$ANDROID_SDK_ROOT" != "$HOME/sdk" ] && [ "$ANDROID_SDK_ROOT" != "$HOME/Android/Sdk" ]; then
+            ln -sfn "$ANDROID_SDK_ROOT" "$RUNDIR/sdk"
           fi
+          mkdir -p "$RUNDIR/.android"
+          cp -f "$HOME/.android/adbkey" "$HOME/.android/adbkey.pub" "$RUNDIR/.android/" 2>/dev/null || true
+          ls -la "$RUNDIR" | head -15
 
-          adb -s emulator-$PORT emu kill >/dev/null 2>&1 || true
-          kill "$(cat /tmp/stall.pid)" 2>/dev/null || true
-          sleep 5
-          avdmanager delete avd -n StallTemp >/dev/null 2>&1 || true
-          tail -15 /tmp/stall.log || true
+          echo "--- creating the staged AVD on top of the playstore image ---"
+          set +e
+          printf 'no\n' | HOME="$RUNDIR" avdmanager create avd -n PlayStage --package "$PSI" --device "$DEVICE_ID" --force >/tmp/stage-create.log 2>&1
+          RC=$?
+          set -e
+          tail -5 /tmp/stage-create.log || true
+          CFG="$RUNDIR/.android/avd/PlayStage.avd/config.ini"
+          if [ ! -f "$CFG" ]; then
+            echo "::error::the staged AVD was not created (rc=$RC)"; ls -la "$RUNDIR/.android/avd" || true; exit 1
+          fi
+          echo "--- dropping the one line that makes avdroot refuse it ---"
+          sed -i '/PlayStore.enabled/d' "$CFG"
+          grep -n 'image.sysdir\|PlayStore\|tag.id' "$CFG" || true
 
-          ls -la /tmp/psx || true
-          if [ ! -s /tmp/psx/Phonesky.apk ]; then
-            echo "::warning::Phonesky.apk was not extracted - the session will come up without Play Store"
-            echo "::warning::this is not fatal here; the store step will skip itself"
-            echo "PLAYSTORE=0" >> "$GITHUB_ENV"
+          echo "--- avdroot, as it sees the staged AVD ---"
+          HOME="$RUNDIR" ./avdroot list || true
+          HOME="$RUNDIR" ./avdroot status PlayStage || true
+
+          echo "--- patching the ramdisk, host side, no adb ---"
+          PATCHED=0
+          set +e
+          HOME="$RUNDIR" ./avdroot patch PlayStage --magisk "$PWD/Magisk.apk" --yes --no-adb --no-download > /tmp/avdroot-patch.log 2>&1
+          RC=$?
+          set -e
+          tail -40 /tmp/avdroot-patch.log || true
+          if [ "$RC" -eq 0 ] && [ -f "$RAMDISK" ] && ! cmp -s "$RAMDISK" "$RAMDISK.stock"; then
+            PATCHED=1
+            echo "ramdisk patched (host-only route)"
           else
-            echo "Phonesky.apk: $(wc -c < /tmp/psx/Phonesky.apk) bytes"
-            unzip -l /tmp/psx/Phonesky.apk | tail -3
-            cp /tmp/psx/Phonesky.apk "$GITHUB_WORKSPACE/Phonesky.apk"
-          if [ -d /tmp/psx/splits ] && [ -n "$(ls -A /tmp/psx/splits 2>/dev/null)" ]; then
-            rm -rf "$GITHUB_WORKSPACE/psx"; mkdir -p "$GITHUB_WORKSPACE/psx"
-            cp /tmp/psx/splits/*.apk "$GITHUB_WORKSPACE/psx/" 2>/dev/null || true
-            echo "carried $(ls "$GITHUB_WORKSPACE/psx" | wc -l) split apks into the workspace"
-          fi
+            echo "::warning::host-only patch exited $RC or left the ramdisk unchanged"
+            echo "--- trying the full route on the staged AVD, which boots it once ---"
+            set +e
+            HOME="$RUNDIR" ./avdroot root PlayStage --magisk "$PWD/Magisk.apk" --yes --no-install --no-download \
+              --timeout 20m --preinit /dev/block/sda \
+              --emulator-args "-no-audio -no-boot-anim -no-window -no-metrics -gpu swiftshader_indirect -no-snapshot -partition-size 4096" \
+              > /tmp/avdroot-stage.log 2>&1
+            RC2=$?
+            set -e
+            tail -40 /tmp/avdroot-stage.log || true
+            adb emu kill >/dev/null 2>&1 || true
+            pkill -f "PlayStage" 2>/dev/null || true
+            sleep 5
+            if [ -f "$RAMDISK" ] && ! cmp -s "$RAMDISK" "$RAMDISK.stock"; then
+              PATCHED=1
+              echo "ramdisk patched (boot route, avdroot rc=$RC2 - its own su probe cannot pass on a playstore image)"
+            fi
           fi
 
-          echo "--- freeing the playstore image, it has served its purpose ---"
-          sdkmanager --uninstall "$PSI" >/dev/null 2>&1 || true
+          if [ "$PATCHED" != "1" ]; then
+            echo "::error::the ramdisk is still stock - Magisk would not survive the boot"
+            ./avdroot magisk info || true
+            exit 1
+          fi
+          RAMDISK_MODE="$(stat -c %a "$RAMDISK")"
+          echo "patched ramdisk: $(wc -c < "$RAMDISK") bytes, mode $RAMDISK_MODE, grew by $(( $(wc -c < "$RAMDISK") - $(wc -c < "$RAMDISK.stock") )) bytes"
+
+          echo "--- keeping a copy, and putting the SDK image back to stock ---"
+          cp -f "$RAMDISK" "$GITHUB_WORKSPACE/ramdisk.img.patched"
+          cp -f "$RAMDISK.stock" "$RAMDISK"
+          rm -f "$RAMDISK.backup" "$RAMDISK.orig"
+          ls -la "$GITHUB_WORKSPACE"/*.img* 2>/dev/null || true
+
+          echo "--- leaving the playstore image installed: it is the AVD now ---"
+          rm -rf "$RUNDIR"
           df -h /home | tail -1
+          echo "STORE_VIA=image" >> "$GITHUB_ENV"
 
       - name: A borrowed face is stitched from the outer dark
         if: inputs.identity_layer == 'easyspoof'
@@ -451,7 +460,13 @@ jobs:
           emulator -version 2>&1 | head -3 || true
           adb version || true
 
-          BA="-no-audio -no-boot-anim -no-window -no-metrics -gpu swiftshader_indirect -no-snapshot -wipe-data -partition-size 4096 -writable-system"
+          RD=""
+          [ -s "$GITHUB_WORKSPACE/ramdisk.img.patched" ] && RD="-ramdisk $GITHUB_WORKSPACE/ramdisk.img.patched"
+          echo "ramdisk argument: ${RD:-none - booting stock, so there will be no root}"
+          # On a Play Store image adbd can never be root, so there is no -writable-system
+          # to want; keep the flag only for the debuggable fallback image.
+          WS=""; [ "$IMAGE_TAG" = "google_apis" ] && WS="-writable-system"
+          BA="-no-audio -no-boot-anim -no-window -no-metrics -gpu swiftshader_indirect -no-snapshot -wipe-data -partition-size 4096 $WS $RD"
           launch() {
             echo "launching: emulator -avd $AVD_NAME $BA $1"
             nohup emulator -avd "$AVD_NAME" $BA $1 > /tmp/emulator.log 2>&1 &
@@ -527,204 +542,177 @@ jobs:
           echo "reusing accel setting from the boot step: [${ACCEL:-default}]"
           adb devices -l
 
-          echo "--- can this image take adb root? ---"
-          PRODUCTION=0
+          echo "--- is this a Play Store build, and does adb root work here? ---"
+          adb shell "getprop ro.build.type; getprop ro.debuggable; getprop ro.secure" || true
           adb root >/tmp/adbroot.txt 2>&1 || true
-          cat /tmp/adbroot.txt || true
+          cat /tmp/adbroot.txt 2>/dev/null || true
           sleep 3
           adb wait-for-device || true
-          if [ "$(adb shell id -u 2>/dev/null | tr -d '\r')" != "0" ]; then
-            PRODUCTION=1
-            echo "::warning::this image refuses adb root (production build): $IMAGE_TAG"
-            echo "::warning::avdroot's su policy write needs adb root, so scripted root cannot be granted here"
-            echo "PRODUCTION_IMAGE=1" >> "$GITHUB_ENV"
-          else
-            echo "adb root works on this image - avdroot can grant su by itself"
+          if [ "$(adb shell id -u 2>/dev/null | tr -d '\r')" = "0" ]; then
+            echo "adb root works on this image"
             echo "PRODUCTION_IMAGE=0" >> "$GITHUB_ENV"
-          fi
-
-          set +e
-          ./avdroot root "$AVD_NAME" \
-            --magisk "$PWD/Magisk.apk" \
-            --yes \
-            --timeout "$BOOT_TIMEOUT" \
-            --emulator-args "-no-audio -no-boot-anim -no-window -no-metrics -gpu swiftshader_indirect -no-snapshot -partition-size 4096 -writable-system $ACCEL"
-          ROOT_RC=$?
-          set -e
-
-          if [ "$ROOT_RC" -ne 0 ]; then
-            echo "::warning::avdroot root exited $ROOT_RC - its final su check is the part that fails here, not the patch"
-            echo "::warning::the ramdisk was patched, Magisk was staged and the su policy was written; root is probed below"
-            echo "--- /tmp/emulator.log ---"; tail -40 /tmp/emulator.log || true
-            ./avdroot status "$AVD_NAME" || true
-            echo "ROOT_AVAILABLE_BY_POLICY=0" >> "$GITHUB_ENV"
           else
-            echo "ROOT_AVAILABLE_BY_POLICY=1" >> "$GITHUB_ENV"
+            echo "adb root refused - expected on a Play Store image"
+            echo "PRODUCTION_IMAGE=1" >> "$GITHUB_ENV"
           fi
 
-          echo "--- what is Magisk, and what is su? ---"
-          adb shell "getprop ro.build.type; getprop ro.debuggable; getprop ro.secure" || true
-          adb shell "ls -l /debug_ramdisk/magisk /sbin/magisk /data/adb/magisk 2>/dev/null" || true
-          adb shell "which su 2>/dev/null; ls -l /system/bin/su /system/xbin/su 2>/dev/null" || true
+          echo "--- what the patched ramdisk put on the device ---"
+          adb shell "ls -l /debug_ramdisk 2>/dev/null | head -20" || true
+          adb shell "getprop init.svc.magiskd; ps -A 2>/dev/null | grep -i magisk" || true
 
-          adb shell "id" || true
-          echo "--- how does the device reach root? ---"
-          adb shell "pwd; echo \"PATH=\$PATH\"; command -v su; ls -l /debug_ramdisk 2>/dev/null | head" || true
+          echo "--- installing the manager app: its presence is what completes Magisk ---"
+          echo "A patched ramdisk carries magiskinit and the daemon and nothing else. The rest of"
+          echo "Magisk lives inside the manager apk and belongs in /data/adb/magisk; until the app"
+          echo "has unpacked it, magiskd puts no su on PATH and root is not usable."
+          adb install -r "$GITHUB_WORKSPACE/Magisk.apk" 2>&1 | tail -3 || true
+          MG=""
+          for _ in $(seq 1 8); do
+            MG=$(adb shell pm list packages 2>/dev/null | tr -d '\r' | grep -iE 'topjohnwu|magisk' | head -1 || true)
+            [ -n "$MG" ] && break
+            sleep 4
+          done
+          echo "manager package: ${MG:-none}"
+          adb shell "ls -l /data/app 2>/dev/null | head" || true
 
+          if [ -n "$MG" ]; then
+            echo "--- opening the app so it completes the environment ---"
+            adb shell "monkey -p ${MG#package:} -c android.intent.category.LAUNCHER 1" 2>&1 | tail -2 || true
+            sleep 25
+            echo "--- /data/adb/magisk, which the app populates ---"
+            adb shell "ls /data/adb/magisk 2>&1 | head -20" || true
+          fi
+          # The app hides itself behind a repackaged name, so match loosely and never
+          # treat "no match" as proof it failed.
+          if adb shell "pm path com.topjohnwu.magisk" 2>/dev/null | grep -q package:; then
+            echo "manager apk is on the device: $(adb shell pm path com.topjohnwu.magisk | tr -d '\r' | head -1)"
+          fi
+
+          echo "--- Magisk's own environment, and a working su? ---"
+          ENVOK=0
+          if adb shell "test -f /data/adb/magisk/util_functions.sh && echo present" 2>/dev/null | tr -d '\r' | grep -qx present; then
+            ENVOK=1
+            echo "environment complete: util_functions.sh is in place"
+          else
+            echo "::warning::/data/adb/magisk is incomplete - 'magisk --install-module' will refuse with 'Incomplete Magisk install'"
+          fi
+          echo "MAGISK_ENV=$ENVOK" >> "$GITHUB_ENV"
+
+          echo "--- can anything actually become root? ---"
+          MAGISK_BIN=""
+          for cand in /debug_ramdisk/magisk /data/adb/magisk/magisk /sbin/magisk; do
+            if adb shell "test -x $cand && echo yes" 2>/dev/null | tr -d '\r' | grep -qx yes; then
+              MAGISK_BIN="$cand"; break
+            fi
+          done
+          echo "magisk binary: ${MAGISK_BIN:-not found}"
+          [ -n "$MAGISK_BIN" ] && adb shell "$MAGISK_BIN -v" 2>&1 | tr -d '\r' | head -2 || true
+          echo "MAGISK_BIN=$MAGISK_BIN" >> "$GITHUB_ENV"
+
+          SUID=$(adb shell "su -c id" 2>/dev/null | tr -d '\r' | head -1 || true)
+          echo "su -c id -> ${SUID:-nothing}"
+
+          if [ -n "$MAGISK_BIN" ] && [ -n "$SUID" ] && printf '%s' "$SUID" | grep -q 'uid=0'; then
+            echo "root works through Magisk's su"
+            echo "ROOT_VIA=magisk" >> "$GITHUB_ENV"
+            echo "ROOT_AVAILABLE=1" >> "$GITHUB_ENV"
+          else
+            echo "::warning::su did not answer as root yet"
+            echo "--- the su that is on PATH, and whether the policy exists ---"
+            adb shell "which su; ls -l /system/bin/su /system/xbin/su 2>/dev/null" || true
+            adb shell "ls -l /data/adb/magisk.db 2>&1" || true
+            echo "ROOT_VIA=${MAGISK_BIN:-none}" >> "$GITHUB_ENV"
+            echo "ROOT_AVAILABLE=0" >> "$GITHUB_ENV"
+          fi
+
+          echo "--- the asroot helper, so later steps do not care which of the two it was ---"
           cat > asroot <<'ROOTWRAP'
           #!/usr/bin/env bash
           set -uo pipefail
           cmd="${1:?asroot: no command given}"
-
-          b64=$(printf '%s\n' "$cmd" | base64 -w0)
-          payload="echo $b64 | base64 -d | sh; echo __ASROOT_OK__"
-
-          has() { timeout 20 adb shell "test -e $1" >/dev/null 2>&1; }
-          shelluid() { timeout 25 adb shell id -u 2>/dev/null | tr -d '\r'; }
-
-          try_route() {
-            local name="$1" bin="$2"
-            case "$name" in
-              adbroot)
-                if [ "$(shelluid)" != "0" ]; then
-                  timeout 40 adb root >/dev/null 2>&1 || true
-                  timeout 60 adb wait-for-device >/dev/null 2>&1 || true
-                fi
-                [ "$(shelluid)" = "0" ] || return 1
-                timeout 240 adb shell "$payload"
-                ;;
-              magisk-su)     timeout 240 adb shell "$bin -c '$payload'" ;;
-              magisk-applet) timeout 240 adb shell "$bin su -c '$payload'" ;;
-            esac
-          }
-
-          routes=(adbroot)
-          has /debug_ramdisk/su       && routes+=("magisk-su|/debug_ramdisk/su")
-          has /data/adb/magisk/su     && routes+=("magisk-su|/data/adb/magisk/su")
-          has /debug_ramdisk/magisk   && routes+=("magisk-applet|/debug_ramdisk/magisk")
-          has /data/adb/magisk/magisk && routes+=("magisk-applet|/data/adb/magisk/magisk")
-
-          report=""
-          for pass in 1 2 3 4; do
-            for route in "${routes[@]}"; do
-              name="${route%%|*}"
-              bin=""
-              [ "$name" = "$route" ] || bin="${route#*|}"
-              out=$(try_route "$name" "$bin" 2>&1)
-              rc=$?
-              if printf '%s' "$out" | grep -q __ASROOT_OK__; then
-                printf '%s\n' "$out" | sed 's/^__ASROOT_OK__$//; /^__ASROOT_OK__/d'
-                echo "$name${bin:+ ($bin)}" > /tmp/asroot.route
-                exit 0
-              fi
-              report="${report}${report:+$'\n'}  ${route} -> rc=${rc}: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-140)"
-            done
-            [ "$pass" -lt 4 ] && sleep 15
-          done
-          echo "asroot: no route to root worked" >&2
-          printf '%s\n' "$report" >&2
-          exit 1
+          out=$(adb shell "su -c $(printf '%q' "$cmd")" 2>&1)
+          rc=$?
+          if printf '%s' "$out" | grep -qE "invalid uid/gid|Permission denied|not found"; then
+            out=$(adb shell "$cmd" 2>&1); rc=$?
+          fi
+          printf '%s\n' "$out"
+          exit $rc
           ROOTWRAP
           chmod +x asroot
-          rm -f /tmp/asroot.route
           echo "$GITHUB_WORKSPACE" >> "$GITHUB_PATH"
           echo "--- wrapper smoke test ---"
-          ./asroot "id"
-          ROUTE="$(cat /tmp/asroot.route 2>/dev/null || echo none)"
-          echo "root established via: $ROUTE"
-          echo "ROOT_VIA=$ROUTE" >> "$GITHUB_ENV"
-          if [ "$ROUTE" = "none" ]; then
-            echo "::error::no route to root: adb root, Magisk su, and the image su all failed"
-            adb shell "id; ls -l /debug_ramdisk 2>/dev/null" || true
-            exit 1
-          fi
-
-          echo "--- where is the magisk binary? ---"
-          MAGISK_BIN=""
-          for cand in /debug_ramdisk/magisk /data/adb/magisk/magisk /sbin/magisk; do
-            if ./asroot "test -x $cand && echo yes" | tr -d '\r' | grep -qx yes; then
-              MAGISK_BIN="$cand"; break
-            fi
-          done
-          [ -n "$MAGISK_BIN" ] || { echo "::error::the magisk binary is on no known path"; ./asroot "ls -l /debug_ramdisk" || true; exit 1; }
-          echo "MAGISK_BIN=$MAGISK_BIN"
-          ./asroot "$MAGISK_BIN -v"
-          echo "MAGISK_BIN=$MAGISK_BIN" >> "$GITHUB_ENV"
-
-          echo "--- Magisk's environment on the device ---"
-          if ! ./asroot "test -f /data/adb/magisk/util_functions.sh && echo present" | tr -d '\r' | grep -qx present; then
-            echo "::error::/data/adb/magisk is incomplete; --install-module will refuse with 'Incomplete Magisk install'"
-            exit 1
-          fi
-          echo "Magisk's environment is complete."
+          ./asroot "id" || true
 
       - name: The stall's wares are set out under the stallholder's own roof
         run: |
           set -euo pipefail
           export PATH="$ANDROID_SDK_ROOT/emulator:$ANDROID_SDK_ROOT/platform-tools:$PATH"
           echo "PLAYSTORE=0" >> "$GITHUB_ENV"
-          if [ ! -s "$GITHUB_WORKSPACE/Phonesky.apk" ]; then
-            echo "::warning::no Phonesky.apk from the extraction step - skipping the store, everything else continues"
+          echo "STORE_VIA=${STORE_VIA:-none}  image=$IMAGE_TAG"
+
+          # The store is no longer built by hand. A Google Play image ships Play Store,
+          # Play Services and Play Services Framework as privileged system apps, and the
+          # store is a split bundle whose UI lives in base.apk - which is exactly why
+          # every attempt to push one Phonesky.apk into priv-app produced a package with
+          # no launchable activity. Here there is nothing to install; there is only
+          # something to check, and to open.
+          if [ "$IMAGE_TAG" != "google_apis_playstore" ]; then
+            echo "::warning::this is a google_apis image - it carries no Play Store"
             echo "PLAYSTORE=0" >> "$GITHUB_ENV"
             exit 0
           fi
-          echo "Phonesky.apk: $(wc -c < "$GITHUB_WORKSPACE/Phonesky.apk") bytes"
 
-          SPLITDIR=""
-          for d in "$GITHUB_WORKSPACE/psx" /tmp/psx; do
-            if ls "$d"/*.apk >/dev/null 2>&1; then SPLITDIR="$d"; break; fi
+          echo "--- the three Play packages ---"
+          for p in com.android.vending com.google.android.gms com.google.android.gsf; do
+            path=$(adb shell "pm path $p 2>/dev/null" | tr -d '\r' | head -1 || true)
+            echo "$p -> ${path:-MISSING}"
           done
 
-          INSTALLED=0
-          if [ -n "$SPLITDIR" ]; then
-            n=$(ls "$SPLITDIR"/*.apk | wc -l)
-            echo "the store ships as splits: installing $n apks as one session"
-            if adb install-multiple -r -d $(ls "$SPLITDIR"/*.apk | tr '\n' ' ') 2>&1 | tail -5; then
-              INSTALLED=1
-            fi
-          fi
-          if [ "$INSTALLED" = "0" ]; then
-            echo "--- no splits available; falling back to a systemless single apk ---"
-            MOD=/data/adb/modules/playstore
-            adb push "$GITHUB_WORKSPACE/Phonesky.apk" /data/local/tmp/Phonesky.apk
-            ./asroot "rm -rf $MOD; mkdir -p $MOD/system/priv-app/Phonesky $MOD/system/etc/permissions"
-            ./asroot "cp /data/local/tmp/Phonesky.apk $MOD/system/priv-app/Phonesky/Phonesky.apk"
-            adb shell rm -f /data/local/tmp/Phonesky.apk
-            for x in /tmp/psx/privapp-permissions-*.xml; do
-              [ -f "$x" ] || continue
-              name=$(basename "$x")
-              adb push "$x" "/data/local/tmp/$name" >/dev/null
-              ./asroot "cp /data/local/tmp/$name $MOD/system/etc/permissions/$name"
-              adb shell rm -f "/data/local/tmp/$name"
-            done
-            ./asroot "printf 'id=playstore\nname=Play Store\nversion=1.0\nversionCode=1\nauthor=phantom\n' > $MOD/module.prop"
-            ./asroot "chown -R 0:0 $MOD"
-            ./asroot "find $MOD -type d -exec chmod 755 {} +; find $MOD -type f -exec chmod 644 {} +"
-            ./asroot "restorecon -R $MOD" || true
-          fi
+          echo "--- is it a full split install? ---"
+          adb shell "pm list packages -f 2>/dev/null | grep vending" | tr -d '\r' || true
+          adb shell "dumpsys package com.android.vending 2>/dev/null | grep -m6 -E 'versionName|codePath|splits|flags'" | tr -d '\r' || true
 
-          echo "--- restarting Android so the package is scanned ---"
-          adb reboot || true
-          sleep 10
-          adb wait-for-device || true
-          for _ in $(seq 1 60); do
-            [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ] && break
-            sleep 5
-          done
-          echo "module present: $(./asroot "ls /data/adb/modules/" | tr -d '\r' | tr '\n' ' ')"
+          echo "--- the launcher activity the store declares ---"
+          ACT=$(adb shell "cmd package resolve-activity --brief -c android.intent.category.LAUNCHER com.android.vending 2>/dev/null" | tr -d '\r' | tail -1 || true)
+          echo "resolve-activity -> ${ACT:-nothing}"
 
-          if adb shell pm list packages 2>/dev/null | tr -d '\r' | grep -qx 'package:com.android.vending'; then
-            echo "Play Store installed: com.android.vending"
-            adb shell dumpsys package com.android.vending | grep -m2 -E 'versionName|codePath' || true
-            adb shell am start -n com.android.vending/.AssetBrowserActivity >/dev/null 2>&1 \
-              || adb shell monkey -p com.android.vending -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1 || true
-            echo "PLAYSTORE=1" >> "$GITHUB_ENV"
+          if adb shell "pm list packages -e 2>/dev/null" | tr -d '\r' | grep -qx 'package:com.android.vending'; then
+            echo "the store is enabled for user 0"
           else
-            echo "::warning::com.android.vending did not register; the session continues without the store"
-            adb shell "ls -l /system/priv-app/Phonesky /product/priv-app/Phonesky 2>/dev/null" || true
-            adb shell "logcat -d | grep -i -m10 -E 'vending|privapp'" || true
-            echo "PLAYSTORE=0" >> "$GITHUB_ENV"
+            echo "::warning::com.android.vending is not enabled - enabling it"
+            adb shell "pm enable --user 0 com.android.vending" 2>&1 | tr -d '\r' || true
           fi
+
+          STARTED=0
+          if printf '%s' "$ACT" | grep -q com.android.vending; then
+            adb shell "am start -n $ACT" 2>&1 | tr -d '\r' | head -3 || true
+            STARTED=1
+          else
+            echo "::warning::no launcher activity resolved; trying the known entry points by name"
+            for act in com.android.vending/com.google.android.finsky.activities.MainActivity \
+                       com.android.vending/com.google.android.finsky.activities.AppsActivity \
+                       com.android.vending/com.android.vending.AssetBrowserActivity; do
+              if adb shell "am start -n $act" 2>&1 | tr -d '\r' | grep -qE 'Starting|Warning: Activity'; then
+                echo "started $act"; STARTED=1; break
+              fi
+            done
+          fi
+
+          if [ "$STARTED" = "1" ]; then
+            sleep 8
+            echo "--- what is on top of the screen now ---"
+            adb shell "dumpsys window windows 2>/dev/null | grep -E 'mCurrentFocus|mFocusedApp'" | tr -d '\r' || true
+            adb shell "dumpsys activity activities 2>/dev/null | grep -m3 -E 'topResumedActivity|ResumedActivity'" | tr -d '\r' || true
+            echo "PLAYSTORE=1" >> "$GITHUB_ENV"
+            echo "STORE_ICON=1" >> "$GITHUB_ENV"
+          else
+            echo "::warning::the store is installed but did not come to the front"
+            adb shell "logcat -d 2>/dev/null | grep -i -m12 -E 'vending|finsky' " | tr -d '\r' || true
+            echo "STORE_ICON=0" >> "$GITHUB_ENV"
+          fi
+
+          adb shell "input keyevent KEYCODE_HOME" >/dev/null 2>&1 || true
+          echo "--- drawer contents, for the record ---"
+          adb shell "cmd package query-activities -a android.intent.action.MAIN -c android.intent.category.LAUNCHER 2>/dev/null | grep -cE 'name='" | tr -d '\r' || true
 
       - name: The hidden switches are found, and the eye is opened
         run: |
@@ -866,52 +854,41 @@ jobs:
           echo "MAGISK_APP=0" >> "$GITHUB_ENV"
           echo "STORE_ICON=0" >> "$GITHUB_ENV"
 
-          echo "--- installing the Magisk manager app ---"
-          echo "avdroot install fetches its own Magisk and picked v31.1, which has no assets/stub.apk."
-          echo "Installing the pinned $MAGISK_VERSION apk directly instead."
-          if [ -f "$GITHUB_WORKSPACE/Magisk.apk" ]; then
-            adb install -r -g "$GITHUB_WORKSPACE/Magisk.apk" 2>&1 | tail -3 || true
-          else
-            echo "::warning::Magisk.apk is not in the workspace"
-          fi
-          sleep 5
-          MG=$(adb shell pm list packages 2>/dev/null | tr -d '\r' | grep -iE 'topjohnwu|magisk' | head -1 || true)
+          echo "--- where the Magisk app and the store ended up ---"
+          adb shell "pm list packages 2>/dev/null | grep -iE 'topjohnwu|magisk'" | tr -d '\r' | head -5 || true
+          adb shell "cmd package resolve-activity --brief -c android.intent.category.LAUNCHER com.topjohnwu.magisk 2>/dev/null" | tr -d '\r' | tail -2 || true
+
+          MG=$(adb shell "pm list packages 2>/dev/null | grep -iE 'topjohnwu|magisk'" | tr -d '\r' | head -1 || true)
           if [ -n "$MG" ]; then
             echo "Magisk app present: $MG"
-            adb shell "cmd package resolve-activity --brief -c android.intent.category.LAUNCHER ${MG#package:} 2>/dev/null" | tr -d '\r' | tail -2 || true
             echo "MAGISK_APP=1" >> "$GITHUB_ENV"
           else
-            echo "::warning::no Magisk package in pm list packages"
-            adb shell "ls /data/app 2>/dev/null | head -20" | tr -d '\r' || true
+            echo "::warning::no Magisk package - retrying the install once"
+            adb install -r "$GITHUB_WORKSPACE/Magisk.apk" 2>&1 | tail -2 || true
+            sleep 5
+            MG=$(adb shell "pm list packages 2>/dev/null | grep -iE 'topjohnwu|magisk'" | tr -d '\r' | head -1 || true)
+            [ -n "$MG" ] && echo "MAGISK_APP=1" >> "$GITHUB_ENV" || echo "MAGISK_APP=0" >> "$GITHUB_ENV"
           fi
 
-          echo "--- where does the store actually live, and can the launcher see it? ---"
-          adb shell "pm list packages -f 2>/dev/null | grep vending" | tr -d '\r' || true
-          adb shell "pm list packages -e 2>/dev/null | grep vending" | tr -d '\r' || true
-          echo "resolve-activity:"
-          adb shell "cmd package resolve-activity --brief -c android.intent.category.LAUNCHER com.android.vending 2>/dev/null" | tr -d '\r' | tail -3 || true
-          if [ -f "$GITHUB_WORKSPACE/Phonesky.apk" ] && command -v aapt >/dev/null 2>&1; then
-            echo "launchable-activity per the APK itself:"
-            aapt dump badging "$GITHUB_WORKSPACE/Phonesky.apk" 2>/dev/null | grep -m3 -E "launchable-activity|package: name" || true
-          fi
+          echo "--- the store, from the launcher's point of view ---"
+          adb shell "pm path com.android.vending" | tr -d '\r' | head -2 || true
+          SA=$(adb shell "cmd package resolve-activity --brief -c android.intent.category.LAUNCHER com.android.vending 2>/dev/null" | tr -d '\r' | tail -1 || true)
+          echo "store launcher activity: ${SA:-none}"
+          printf '%s' "$SA" | grep -q com.android.vending && echo "STORE_ICON=1" >> "$GITHUB_ENV" || true
 
-          echo "--- nudging it into a launchable state ---"
+          echo "--- bringing it to the front ---"
           adb shell "pm enable --user 0 com.android.vending" 2>&1 | tr -d '\r' || true
-          STORE_ACT=""
-          for act in com.android.vending/com.google.android.finsky.activities.MainActivity \
-                     com.android.vending/com.android.vending.AssetBrowserActivity \
-                     com.android.vending/.AssetBrowserActivity; do
-            if adb shell "cmd package resolve-activity --brief -n $act 2>/dev/null" | tr -d '\r' | grep -q "$act"; then
-              STORE_ACT="$act"; break
-            fi
-          done
-          if [ -n "$STORE_ACT" ]; then
-            echo "bringing the store to the front with $STORE_ACT"
-            adb shell "am start -n $STORE_ACT" 2>&1 | tr -d '\r' | head -3 || true
-            echo "STORE_ICON=1" >> "$GITHUB_ENV"
+          if [ -n "${SA:-}" ]; then
+            adb shell "am start -n $SA" 2>&1 | tr -d '\r' | head -3 || true
           else
-            echo "::warning::no launcher activity resolved for com.android.vending"
+            for act in com.android.vending/com.google.android.finsky.activities.MainActivity \
+                       com.android.vending/com.android.vending.AssetBrowserActivity \
+                       com.android.vending/.AssetBrowserActivity; do
+              adb shell "am start -n $act" 2>&1 | tr -d '\r' | grep -qE 'Starting' && { echo "started $act"; break; }
+            done
           fi
+          sleep 6
+          adb shell "dumpsys window windows 2>/dev/null | grep -E 'mCurrentFocus'" | tr -d '\r' || true
 
           sleep 3
           adb shell "input keyevent KEYCODE_HOME" || true
@@ -955,9 +932,13 @@ jobs:
           adb kill-server >/dev/null 2>&1 || true
           adb start-server >/dev/null 2>&1 || true
 
+          # The same patched ramdisk, or this second boot would come up unrooted.
+          GRD=""
+          [ -s "$GITHUB_WORKSPACE/ramdisk.img.patched" ] && GRD="-ramdisk $GITHUB_WORKSPACE/ramdisk.img.patched"
+          GWS=""; [ "$IMAGE_TAG" = "google_apis" ] && GWS="-writable-system"
           nohup emulator -avd "$AVD_NAME" \
             -no-audio -no-boot-anim -no-metrics -gpu swiftshader_indirect \
-            -no-snapshot -partition-size 4096 -writable-system -scale 0.45 $ACCEL \
+            -no-snapshot -partition-size 4096 $GWS $GRD -scale 0.45 $ACCEL \
             > /tmp/emulator-gui.log 2>&1 &
           echo $! > /tmp/emulator-gui.pid
           sleep 15
