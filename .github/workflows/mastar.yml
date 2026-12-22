@@ -32,9 +32,6 @@ jobs:
       - name: "What's in a name? That which we call a rose"
         shell: pwsh
         run: |
-          winget install --id Tonec.InternetDownloadManager --exact --source winget --accept-source-agreements --accept-package-agreements --silent
-          if ($LASTEXITCODE -ne 0) { throw "IDM installation failed with exit code $LASTEXITCODE" }
-
           $packages = winget search --id Python.Python.3 --source winget --accept-source-agreements
           if ($LASTEXITCODE -ne 0) { throw "Python package search failed with exit code $LASTEXITCODE" }
           $pythonId = $packages | ForEach-Object {
